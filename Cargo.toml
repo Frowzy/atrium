@@ -6,6 +6,7 @@ members = [
     "lib/bootinfo",
     "lib/crypto",
     "lib/x86",
+    "lib/vault",
     "lib/virtio",
     "lib/x509",
     "lib/tls",
@@ -15,7 +16,10 @@ members = [
     "servers/glass",
     "servers/conductor",
     "servers/netd",
+    "servers/vaultd",
+    "servers/mediad",
     "lib/elf",
+    "lib/fat",
     "lib/gfx",
     "lib/heap",
     "lib/net",
@@ -25,7 +29,7 @@ members = [
     "xtask",
 ]
 # Host-buildable crates only. Boot crates are built per-target by `cargo xtask build`.
-default-members = ["lib/bootinfo", "lib/crypto", "lib/elf", "lib/gfx", "lib/heap", "lib/net", "lib/proto", "lib/ui", "lib/x509", "lib/tls", "lib/web", "xtask"]
+default-members = ["lib/bootinfo", "lib/crypto", "lib/elf", "lib/fat", "lib/gfx", "lib/heap", "lib/net", "lib/proto", "lib/ui", "lib/vault", "lib/x509", "lib/tls", "lib/web", "xtask"]
 
 [workspace.package]
 version = "0.1.0"

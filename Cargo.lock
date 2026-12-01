@@ -26,6 +26,10 @@ name = "elf"
 version = "0.1.0"
 
 [[package]]
+name = "fat"
+version = "0.1.0"
+
+[[package]]
 name = "gfx"
 version = "0.1.0"
 
@@ -80,6 +84,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mediad"
+version = "0.1.0"
+dependencies = [
+ "fat",
+ "rt",
+ "virtio",
+]
+
+[[package]]
 name = "net"
 version = "0.1.0"
 
@@ -120,6 +133,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "vault"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
+name = "vaultd"
+version = "0.1.0"
+dependencies = [
+ "rt",
+ "vault",
+ "virtio",
+]
+
+[[package]]
 name = "virtio"
 version = "0.1.0"
 dependencies = [
@@ -144,3 +173,6 @@ version = "0.1.0"
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "gfx",
+]

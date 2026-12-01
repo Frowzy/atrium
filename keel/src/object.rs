@@ -115,7 +115,7 @@ impl WaitQueue {
 
 // ------------------------------------------------------------------ channels
 
-pub const MAX_MESSAGE: usize = 256 * 1024;
+pub const MAX_MESSAGE: usize = 2 * 1024 * 1024;
 pub const MAX_HANDLES: usize = 16;
 const MAX_QUEUE: usize = 4096;
 

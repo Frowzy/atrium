@@ -1,0 +1,552 @@
+//! Vault v1: Atrium's object store. There is no filesystem: everything the
+//! person keeps is a typed, versioned object with provenance.
+//!
+//! On disk it is an append-only log of checksummed records after a small
+//! superblock. Every change (including deletes and undos) is a new version, so
+//! nothing is ever overwritten; recovery scans the log and stops at the first
+//! record that is torn, stale (other format epoch) or out of sequence.
+//! The in-memory index holds every version's metadata; contents stay on disk.
+#![no_std]
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use crypto::sha2::Sha256;
+
+pub const SECTOR: usize = 512;
+const SUPER_MAGIC: &[u8; 8] = b"ATRVAULT";
+const RECORD_MAGIC: &[u8; 4] = b"VREC";
+const FORMAT_VERSION: u32 = 1;
+const LOG_START: u64 = 8;
+const HEADER: usize = 48;
+const KIND_VERSION: u8 = 1;
+pub const MAX_CONTENT: usize = 8 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Io,
+    NotFormatted,
+    Full,
+    NotFound,
+    Corrupt,
+    TooLarge,
+}
+
+/// Raw storage: 512-byte sectors.
+pub trait BlockDevice {
+    fn sectors(&self) -> u64;
+    fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), Error>;
+    fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), Error>;
+    fn flush(&mut self) -> Result<(), Error>;
+}
+
+pub type Props = Vec<(String, String)>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionMeta {
+    pub version: u32,
+    pub ty: String,
+    pub props: Props,
+    pub actor: String,
+    /// What caused this change, e.g. "ws1/turn7" or "import/usb-1".
+    pub cause: String,
+    pub time: u64,
+    pub deleted: bool,
+    pub content_len: u32,
+    /// First characters of text content, for search and cards.
+    pub snippet: String,
+    sector: u64,
+    content_at: u32,
+}
+
+impl VersionMeta {
+    pub fn prop(&self, key: &str) -> Option<&str> {
+        self.props.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+}
+
+/// A change to write.
+#[derive(Clone, Debug, Default)]
+pub struct Change {
+    /// None creates a new object.
+    pub id: Option<u64>,
+    pub ty: String,
+    pub props: Props,
+    pub content: Vec<u8>,
+    pub actor: String,
+    pub cause: String,
+    pub time: u64,
+    pub deleted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cond {
+    Eq(String, String),
+    Contains(String, String),
+    Range { key: String, lo: Option<String>, hi: Option<String> },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Query {
+    pub ty: Option<String>,
+    pub conds: Vec<Cond>,
+    /// Case-insensitive search over type, properties and text.
+    pub text: Option<String>,
+    pub order_by: Option<String>,
+    pub desc: bool,
+    pub limit: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RevertReport {
+    pub reverted: usize,
+    /// Objects changed again after the cause, left alone.
+    pub conflicts: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub objects: usize,
+    pub versions: usize,
+    pub used_bytes: u64,
+    pub capacity_bytes: u64,
+}
+
+pub struct Vault<D: BlockDevice> {
+    dev: D,
+    epoch: u64,
+    next_sector: u64,
+    next_seq: u64,
+    rng: u64,
+    objects: BTreeMap<u64, Vec<VersionMeta>>,
+}
+
+fn checksum(parts: &[&[u8]]) -> [u8; 16] {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p);
+    }
+    h.finish()[..16].try_into().unwrap()
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+struct Cursor<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        let s = self.b.get(self.i..self.i + n).ok_or(Error::Corrupt)?;
+        self.i += n;
+        Ok(s)
+    }
+    fn u32(&mut self) -> Result<u32, Error> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, Error> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn string(&mut self) -> Result<String, Error> {
+        let n = self.u32()? as usize;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| Error::Corrupt)
+    }
+}
+
+fn snippet(content: &[u8]) -> String {
+    match core::str::from_utf8(&content[..content.len().min(1024)]) {
+        Ok(s) => s.chars().take(280).collect(),
+        Err(e) => core::str::from_utf8(&content[..e.valid_up_to()]).unwrap_or("").chars().take(280).collect(),
+    }
+}
+
+/// Numbers compare numerically (to 6 decimals), everything else as text.
+fn as_number(s: &str) -> Option<i128> {
+    let s = s.trim();
+    let (neg, s) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s),
+    };
+    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
+    if int.is_empty() || !int.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut v: i128 = int.parse().ok()?;
+    let mut digits = 0;
+    for c in frac.bytes().take(6) {
+        v = v * 10 + (c - b'0') as i128;
+        digits += 1;
+    }
+    for _ in digits..6 {
+        v *= 10;
+    }
+    Some(if neg { -v } else { v })
+}
+
+fn compare(a: &str, b: &str) -> core::cmp::Ordering {
+    match (as_number(a), as_number(b)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        _ => a.cmp(b),
+    }
+}
+
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let h: Vec<char> = haystack.chars().flat_map(char::to_lowercase).collect();
+    let n: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    h.windows(n.len()).any(|w| w == n.as_slice())
+}
+
+impl<D: BlockDevice> Vault<D> {
+    /// Writes a fresh superblock (a new epoch invalidates any old log).
+    pub fn format(mut dev: D, seed: u64, now: u64) -> Result<Self, Error> {
+        let epoch = seed | 1;
+        let mut sb = [0u8; SECTOR];
+        sb[0..8].copy_from_slice(SUPER_MAGIC);
+        sb[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        sb[16..24].copy_from_slice(&epoch.to_le_bytes());
+        sb[24..32].copy_from_slice(&now.to_le_bytes());
+        let c = checksum(&[&sb[0..32]]);
+        sb[32..48].copy_from_slice(&c);
+        dev.write(0, &sb)?;
+        dev.flush()?;
+        Ok(Vault { dev, epoch, next_sector: LOG_START, next_seq: 1, rng: seed ^ 0x9E37_79B9_7F4A_7C15, objects: BTreeMap::new() })
+    }
+
+    fn superblock_valid(dev: &mut D) -> Result<bool, Error> {
+        let mut sb = [0u8; SECTOR];
+        dev.read(0, &mut sb)?;
+        Ok(&sb[0..8] == SUPER_MAGIC && checksum(&[&sb[0..32]]) == sb[32..48])
+    }
+
+    /// Opens the vault on `dev`, formatting the disk first if it has none.
+    /// Returns whether it was formatted.
+    pub fn open_or_format(mut dev: D, seed: u64, now: u64) -> Result<(Self, bool), Error> {
+        if Self::superblock_valid(&mut dev)? {
+            Ok((Self::open(dev, seed)?, false))
+        } else {
+            Ok((Self::format(dev, seed, now)?, true))
+        }
+    }
+
+    /// Opens an existing vault, replaying its log.
+    pub fn open(mut dev: D, seed: u64) -> Result<Self, Error> {
+        let mut sb = [0u8; SECTOR];
+        dev.read(0, &mut sb)?;
+        if &sb[0..8] != SUPER_MAGIC || checksum(&[&sb[0..32]]) != sb[32..48] {
+            return Err(Error::NotFormatted);
+        }
+        let epoch = u64::from_le_bytes(sb[16..24].try_into().unwrap());
+        let mut v = Vault { dev, epoch, next_sector: LOG_START, next_seq: 1, rng: seed | 1, objects: BTreeMap::new() };
+        v.replay()?;
+        Ok(v)
+    }
+
+    fn replay(&mut self) -> Result<(), Error> {
+        let total = self.dev.sectors();
+        let mut first = [0u8; SECTOR];
+        while self.next_sector < total {
+            self.dev.read(self.next_sector, &mut first)?;
+            if &first[0..4] != RECORD_MAGIC
+                || u64::from_le_bytes(first[4..12].try_into().unwrap()) != self.epoch
+                || u64::from_le_bytes(first[12..20].try_into().unwrap()) != self.next_seq
+            {
+                break;
+            }
+            let len = u32::from_le_bytes(first[24..28].try_into().unwrap()) as usize;
+            if len > MAX_CONTENT + 64 * 1024 {
+                break;
+            }
+            let sectors = (HEADER + len).div_ceil(SECTOR) as u64;
+            if self.next_sector + sectors > total {
+                break;
+            }
+            let mut rec = vec![0u8; sectors as usize * SECTOR];
+            self.dev.read(self.next_sector, &mut rec)?;
+            let payload = &rec[HEADER..HEADER + len];
+            if checksum(&[&rec[0..32], payload]) != rec[32..48] {
+                break; // torn write: the log ends here
+            }
+            if rec[20] == KIND_VERSION {
+                let (id, meta) = Self::decode(payload, self.next_sector)?;
+                self.objects.entry(id).or_default().push(meta);
+            }
+            self.next_sector += sectors;
+            self.next_seq += 1;
+        }
+        Ok(())
+    }
+
+    fn decode(p: &[u8], sector: u64) -> Result<(u64, VersionMeta), Error> {
+        let mut c = Cursor { b: p, i: 0 };
+        let id = c.u64()?;
+        let version = c.u32()?;
+        let time = c.u64()?;
+        let deleted = c.take(1)?[0] != 0;
+        let ty = c.string()?;
+        let actor = c.string()?;
+        let cause = c.string()?;
+        let n = c.u32()? as usize;
+        let mut props = Vec::with_capacity(n.min(256));
+        for _ in 0..n {
+            let k = c.string()?;
+            let v = c.string()?;
+            props.push((k, v));
+        }
+        let content_len = c.u32()?;
+        let content_at = (HEADER + c.i) as u32;
+        let content = c.take(content_len as usize)?;
+        Ok((
+            id,
+            VersionMeta {
+                version,
+                ty,
+                props,
+                actor,
+                cause,
+                time,
+                deleted,
+                content_len,
+                snippet: snippet(content),
+                sector,
+                content_at,
+            },
+        ))
+    }
+
+    fn new_id(&mut self) -> u64 {
+        loop {
+            let mut x = self.rng;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.rng = x;
+            let id = x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 16; // 48-bit ids read well
+            if id != 0 && !self.objects.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    /// Appends a new version. Durable after [`Vault::commit`].
+    pub fn put(&mut self, change: Change) -> Result<(u64, u32), Error> {
+        if change.content.len() > MAX_CONTENT {
+            return Err(Error::TooLarge);
+        }
+        let id = match change.id {
+            Some(id) => {
+                if !self.objects.contains_key(&id) {
+                    return Err(Error::NotFound);
+                }
+                id
+            }
+            None => self.new_id(),
+        };
+        let version = self.objects.get(&id).map_or(1, |v| v.last().map_or(1, |m| m.version + 1));
+
+        let mut p = Vec::with_capacity(128 + change.content.len());
+        p.extend_from_slice(&id.to_le_bytes());
+        p.extend_from_slice(&version.to_le_bytes());
+        p.extend_from_slice(&change.time.to_le_bytes());
+        p.push(change.deleted as u8);
+        put_str(&mut p, &change.ty);
+        put_str(&mut p, &change.actor);
+        put_str(&mut p, &change.cause);
+        p.extend_from_slice(&(change.props.len() as u32).to_le_bytes());
+        for (k, v) in &change.props {
+            put_str(&mut p, k);
+            put_str(&mut p, v);
+        }
+        p.extend_from_slice(&(change.content.len() as u32).to_le_bytes());
+        let content_at = (HEADER + p.len()) as u32;
+        p.extend_from_slice(&change.content);
+
+        let sectors = (HEADER + p.len()).div_ceil(SECTOR) as u64;
+        if self.next_sector + sectors > self.dev.sectors() {
+            return Err(Error::Full);
+        }
+        let mut rec = vec![0u8; sectors as usize * SECTOR];
+        rec[0..4].copy_from_slice(RECORD_MAGIC);
+        rec[4..12].copy_from_slice(&self.epoch.to_le_bytes());
+        rec[12..20].copy_from_slice(&self.next_seq.to_le_bytes());
+        rec[20] = KIND_VERSION;
+        rec[24..28].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        let c = checksum(&[&rec[0..32], &p]);
+        rec[32..48].copy_from_slice(&c);
+        rec[HEADER..HEADER + p.len()].copy_from_slice(&p);
+        self.dev.write(self.next_sector, &rec)?;
+
+        let meta = VersionMeta {
+            version,
+            ty: change.ty,
+            props: change.props,
+            actor: change.actor,
+            cause: change.cause,
+            time: change.time,
+            deleted: change.deleted,
+            content_len: change.content.len() as u32,
+            snippet: snippet(&change.content),
+            sector: self.next_sector,
+            content_at,
+        };
+        self.objects.entry(id).or_default().push(meta);
+        self.next_sector += sectors;
+        self.next_seq += 1;
+        Ok((id, version))
+    }
+
+    /// Makes everything written so far durable.
+    pub fn commit(&mut self) -> Result<(), Error> {
+        self.dev.flush()
+    }
+
+    /// The latest version (or a given one) with its content.
+    pub fn get(&mut self, id: u64, version: Option<u32>) -> Result<(VersionMeta, Vec<u8>), Error> {
+        let versions = self.objects.get(&id).ok_or(Error::NotFound)?;
+        let meta = match version {
+            Some(v) => versions.iter().find(|m| m.version == v).ok_or(Error::NotFound)?,
+            None => versions.last().ok_or(Error::NotFound)?,
+        }
+        .clone();
+        let start = meta.content_at as usize;
+        let end = start + meta.content_len as usize;
+        let mut rec = vec![0u8; end.div_ceil(SECTOR) * SECTOR];
+        self.dev.read(meta.sector, &mut rec)?;
+        Ok((meta, rec[start..end].to_vec()))
+    }
+
+    pub fn latest(&self, id: u64) -> Option<&VersionMeta> {
+        self.objects.get(&id)?.last()
+    }
+
+    pub fn history(&self, id: u64) -> &[VersionMeta] {
+        self.objects.get(&id).map_or(&[], |v| v.as_slice())
+    }
+
+    fn matches(m: &VersionMeta, q: &Query) -> bool {
+        if m.deleted || q.ty.as_ref().is_some_and(|t| *t != m.ty) {
+            return false;
+        }
+        for c in &q.conds {
+            let ok = match c {
+                Cond::Eq(k, v) => m.prop(k) == Some(v.as_str()),
+                Cond::Contains(k, v) => m.prop(k).is_some_and(|p| contains_ci(p, v)),
+                Cond::Range { key, lo, hi } => m.prop(key).is_some_and(|p| {
+                    lo.as_ref().is_none_or(|l| compare(p, l).is_ge()) && hi.as_ref().is_none_or(|h| compare(p, h).is_le())
+                }),
+            };
+            if !ok {
+                return false;
+            }
+        }
+        match &q.text {
+            None => true,
+            Some(t) => {
+                contains_ci(&m.ty, t) || contains_ci(&m.snippet, t) || m.props.iter().any(|(_, v)| contains_ci(v, t))
+            }
+        }
+    }
+
+    /// Latest live versions matching the query.
+    pub fn query(&self, q: &Query) -> Vec<(u64, &VersionMeta)> {
+        let mut hits: Vec<(u64, &VersionMeta)> = self
+            .objects
+            .iter()
+            .filter_map(|(id, v)| v.last().map(|m| (*id, m)))
+            .filter(|(_, m)| Self::matches(m, q))
+            .collect();
+        if let Some(key) = &q.order_by {
+            hits.sort_by(|a, b| {
+                let o = compare(a.1.prop(key).unwrap_or(""), b.1.prop(key).unwrap_or(""));
+                if q.desc { o.reverse() } else { o }
+            });
+        }
+        if q.limit > 0 {
+            hits.truncate(q.limit);
+        }
+        hits
+    }
+
+    /// Every (object, version) written by a cause.
+    pub fn changes_by(&self, cause: &str) -> Vec<(u64, u32)> {
+        let mut out = Vec::new();
+        for (id, versions) in &self.objects {
+            for m in versions.iter().filter(|m| m.cause == cause) {
+                out.push((*id, m.version));
+            }
+        }
+        out
+    }
+
+    /// Undoes everything `cause` did: objects it created are deleted, objects
+    /// it changed get their earlier state back. Objects changed again since
+    /// are left alone and reported as conflicts. The undo is itself a cause,
+    /// so it can be undone too.
+    pub fn revert(&mut self, cause: &str, actor: &str, new_cause: &str, time: u64) -> Result<RevertReport, Error> {
+        let mut report = RevertReport::default();
+        let ids: Vec<u64> = self.objects.iter().filter(|(_, v)| v.iter().any(|m| m.cause == cause)).map(|(id, _)| *id).collect();
+        for id in ids {
+            let versions = &self.objects[&id];
+            if versions.last().is_none_or(|m| m.cause != cause) {
+                report.conflicts += 1;
+                continue;
+            }
+            let first = versions.iter().position(|m| m.cause == cause).unwrap();
+            let change = if first == 0 {
+                let latest = versions.last().unwrap();
+                Change {
+                    id: Some(id),
+                    ty: latest.ty.clone(),
+                    props: latest.props.clone(),
+                    content: Vec::new(),
+                    actor: actor.into(),
+                    cause: new_cause.into(),
+                    time,
+                    deleted: true,
+                }
+            } else {
+                let before = versions[first - 1].version;
+                let (meta, content) = self.get(id, Some(before))?;
+                Change {
+                    id: Some(id),
+                    ty: meta.ty,
+                    props: meta.props,
+                    content,
+                    actor: actor.into(),
+                    cause: new_cause.into(),
+                    time,
+                    deleted: meta.deleted,
+                }
+            };
+            self.put(change)?;
+            report.reverted += 1;
+        }
+        self.commit()?;
+        Ok(report)
+    }
+
+    pub fn stats(&self) -> Stats {
+        Stats {
+            objects: self.objects.values().filter(|v| v.last().is_some_and(|m| !m.deleted)).count(),
+            versions: self.objects.values().map(Vec::len).sum(),
+            used_bytes: self.next_sector * SECTOR as u64,
+            capacity_bytes: self.dev.sectors() * SECTOR as u64,
+        }
+    }
+
+    pub fn into_device(self) -> D {
+        self.dev
+    }
+}
+
+#[cfg(test)]
+mod tests;

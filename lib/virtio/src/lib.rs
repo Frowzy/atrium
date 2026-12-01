@@ -246,6 +246,12 @@ impl Device {
     pub fn config_u16(&self, off: usize) -> u16 {
         self.device_cfg.map_or(0, |r| r.r16(off))
     }
+    pub fn config_u32(&self, off: usize) -> u32 {
+        self.device_cfg.map_or(0, |r| r.r32(off))
+    }
+    pub fn config_u64(&self, off: usize) -> u64 {
+        self.config_u32(off) as u64 | (self.config_u32(off + 4) as u64) << 32
+    }
     pub fn config_write_u8(&self, off: usize, v: u8) {
         if let Some(r) = self.device_cfg {
             r.w8(off, v);
@@ -257,6 +263,8 @@ impl Device {
         self.isr.map_or(0, |r| r.r8(0))
     }
 }
+
+pub mod blk;
 
 /// A split virtqueue.
 pub struct Queue {

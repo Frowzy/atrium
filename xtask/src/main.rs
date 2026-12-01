@@ -13,8 +13,12 @@
 //!   --after TEXT      wait for TEXT after typing (repeatable)
 //!   --interactive     keep running until QEMU exits (no expectations)
 //!   --mock            serve a local mock of the Messages API and point Atrium at it
+//!   --fresh-vault     start with an empty Vault disk (it persists across runs otherwise)
+//!   --media           attach a read-only FAT disk with a 500-file test corpus (USB stand-in)
 //!   --smp N, --mem SIZE, --net, --ca-file PATH
 //!   --api-key-file PATH | --api-key-env VAR   pass a Claude API key via fw_cfg (dev only)
+
+mod corpus;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -65,7 +69,7 @@ fn main() -> ExitCode {
 }
 
 /// Server binaries packed into the boot bundle, in start order.
-const SERVERS: &[&str] = &["glass", "inputd", "netd", "conductor"];
+const SERVERS: &[&str] = &["glass", "inputd", "netd", "vaultd", "mediad", "conductor"];
 
 fn build() -> Result<PathBuf, String> {
     provenance()?;
@@ -180,6 +184,8 @@ struct RunOptions {
     mem: String,
     net: bool,
     fw_cfg: Vec<(String, PathBuf)>,
+    fresh_vault: bool,
+    media: bool,
 }
 
 fn parse_run(args: &[String]) -> Result<RunOptions, String> {
@@ -193,6 +199,8 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
         mem: "2G".into(),
         net: false,
         fw_cfg: vec![],
+        fresh_vault: false,
+        media: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -201,6 +209,8 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
             "--expect" | "--after" => o.steps.push(Step::Expect(val()?)),
             "--type" => o.steps.push(Step::Type(val()?)),
             "--mock" => o.mock = true,
+            "--fresh-vault" => o.fresh_vault = true,
+            "--media" => o.media = true,
             "--timeout" => o.timeout = Duration::from_secs(val()?.parse().map_err(|_| "bad --timeout")?),
             "--screenshot" => o.screenshot = Some(PathBuf::from(val()?)),
             "--interactive" => o.interactive = true,
@@ -316,6 +326,21 @@ fn run_qemu(o: &RunOptions) -> Result<(), String> {
         cmd.args(["-nic", "none"]);
     }
     cmd.args(["-device", "virtio-keyboard-pci,disable-legacy=on"]);
+    // The Vault disk persists across runs (64 MiB raw image).
+    let vault = run_dir.join("vault.img");
+    if o.fresh_vault || !vault.exists() {
+        let f = fs::File::create(&vault).map_err(|e| e.to_string())?;
+        f.set_len(64 << 20).map_err(|e| e.to_string())?;
+    }
+    cmd.args(["-drive", &format!("if=none,id=vault,format=raw,file={}", vault.display())]);
+    cmd.args(["-device", "virtio-blk-pci,drive=vault,disable-legacy=on,serial=atrium-vault,addr=0x8"]);
+    if o.media {
+        let media = root().join("target/media");
+        let n = corpus::build(&media)?;
+        println!("  media: {n}-file corpus in {}", media.display());
+        cmd.args(["-drive", &format!("if=none,id=media,format=raw,readonly=on,file=fat:{}", media.display())]);
+        cmd.args(["-device", "virtio-blk-pci,drive=media,disable-legacy=on,serial=atrium-import,addr=0x9"]);
+    }
     for (name, path) in &o.fw_cfg {
         cmd.args(["-fw_cfg", &format!("name={name},file={}", path.display())]);
     }

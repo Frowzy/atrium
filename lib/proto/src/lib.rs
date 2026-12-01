@@ -188,6 +188,150 @@ pub mod net {
     pub const TEXT: u8 = 8;
 }
 
+/// mediad ↔ conductor: removable media (USB-stick stand-in) and import.
+pub mod media {
+    pub const MEDIUM: u8 = 0x70; // SERIAL, LABEL, FILES, BYTES | ERROR
+    pub const IMPORT: u8 = 0x71; // REQ, CAUSE
+    pub const PROGRESS: u8 = 0x72; // REQ, DONE, FILES
+    pub const IMPORTED: u8 = 0x73; // REQ, DONE, BYTES, CAUSE, SUMMARY | ERROR
+
+    pub const REQ: u8 = 1;
+    pub const SERIAL: u8 = 2;
+    pub const LABEL: u8 = 3;
+    pub const FILES: u8 = 4;
+    pub const BYTES: u8 = 5;
+    pub const CAUSE: u8 = 6;
+    pub const DONE: u8 = 7;
+    pub const SUMMARY: u8 = 8;
+    pub const ERROR: u8 = 9;
+}
+
+/// Clients ↔ vaultd: the object store.
+pub mod vault {
+    // Requests; every request carries REQ.
+    pub const PUT: u8 = 0x50; // [ID], TYPE, KEY/VALUE*, CONTENT, ACTOR, CAUSE, [DELETED]
+    pub const GET: u8 = 0x51; // ID, [VERSION]
+    pub const QUERY: u8 = 0x52; // [TYPE], COND*, [TEXT], [ORDER, DESC], [LIMIT]
+    pub const HISTORY: u8 = 0x53; // ID
+    pub const REVERT: u8 = 0x54; // CAUSE, ACTOR, NEW_CAUSE
+    pub const STATS: u8 = 0x55;
+    // Replies; every reply carries REQ.
+    pub const OK: u8 = 0x60; // ID, VERSION (put) | COUNT, CONFLICTS (revert) | stats fields
+    pub const OBJECT: u8 = 0x61; // ID, VERSION, TYPE, KEY/VALUE*, CONTENT, ACTOR, CAUSE, TIME, DELETED
+    pub const RESULTS: u8 = 0x62; // ITEM* (each a nested OBJECT message without CONTENT, with SNIPPET)
+    pub const ERROR: u8 = 0x6F; // ERROR (text)
+
+    pub const REQ: u8 = 1;
+    pub const ID: u8 = 2;
+    pub const VERSION: u8 = 3;
+    pub const TYPE: u8 = 4;
+    pub const KEY: u8 = 5;
+    pub const VALUE: u8 = 6;
+    pub const CONTENT: u8 = 7;
+    pub const ACTOR: u8 = 8;
+    pub const CAUSE: u8 = 9;
+    pub const TIME: u8 = 10;
+    pub const DELETED: u8 = 11;
+    pub const TEXT: u8 = 12;
+    /// op byte ('=', '~' contains, '[' range), key, 0, value[, 0, hi]
+    pub const COND: u8 = 13;
+    pub const ORDER: u8 = 14;
+    pub const DESC: u8 = 15;
+    pub const LIMIT: u8 = 16;
+    pub const ITEM: u8 = 17;
+    pub const COUNT: u8 = 18;
+    pub const ERROR_TEXT: u8 = 19;
+    pub const SNIPPET: u8 = 20;
+    pub const NEW_CAUSE: u8 = 21;
+    pub const CONFLICTS: u8 = 22;
+    pub const USED: u8 = 23;
+    pub const CAPACITY: u8 = 24;
+    pub const OBJECTS: u8 = 25;
+    pub const VERSIONS: u8 = 26;
+
+    use super::{Reader, Writer};
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    /// An object version as carried on the wire (content optional).
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct Object {
+        pub id: u64,
+        pub version: u32,
+        pub ty: String,
+        pub props: Vec<(String, String)>,
+        pub content: Option<Vec<u8>>,
+        pub snippet: String,
+        pub actor: String,
+        pub cause: String,
+        pub time: u64,
+        pub deleted: bool,
+    }
+
+    impl Object {
+        pub fn prop(&self, key: &str) -> Option<&str> {
+            self.props.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        }
+
+        pub fn write(&self, mut w: Writer) -> Writer {
+            w = w.u64(ID, self.id).u32(VERSION, self.version).str(TYPE, &self.ty);
+            for (k, v) in &self.props {
+                w = w.str(KEY, k).str(VALUE, v);
+            }
+            if let Some(c) = &self.content {
+                w = w.bytes(CONTENT, c);
+            }
+            w.str(SNIPPET, &self.snippet)
+                .str(ACTOR, &self.actor)
+                .str(CAUSE, &self.cause)
+                .u64(TIME, self.time)
+                .u8(DELETED, self.deleted as u8)
+        }
+
+        pub fn read(r: &Reader) -> Object {
+            let mut props = Vec::new();
+            let mut key: Option<String> = None;
+            for (tag, v) in r.fields() {
+                match tag {
+                    KEY => key = Some(String::from_utf8_lossy(v).into_owned()),
+                    VALUE => {
+                        if let Some(k) = key.take() {
+                            props.push((k, String::from_utf8_lossy(v).into_owned()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Object {
+                id: r.u64(ID).unwrap_or(0),
+                version: r.u32(VERSION).unwrap_or(0),
+                ty: r.string(TYPE),
+                props,
+                content: r.get(CONTENT).map(|c| c.to_vec()),
+                snippet: r.string(SNIPPET),
+                actor: r.string(ACTOR),
+                cause: r.string(CAUSE),
+                time: r.u64(TIME).unwrap_or(0),
+                deleted: r.u8(DELETED).unwrap_or(0) != 0,
+            }
+        }
+    }
+
+    /// Encodes a query condition for the COND field.
+    pub fn cond(op: u8, key: &str, value: &str, hi: Option<&str>) -> Vec<u8> {
+        let mut c = Vec::with_capacity(key.len() + value.len() + 4);
+        c.push(op);
+        c.extend_from_slice(key.as_bytes());
+        c.push(0);
+        c.extend_from_slice(value.as_bytes());
+        if let Some(h) = hi {
+            c.push(0);
+            c.extend_from_slice(h.as_bytes());
+        }
+        c
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

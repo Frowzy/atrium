@@ -6,6 +6,8 @@ extern crate alloc;
 
 pub use proto;
 
+pub mod vault;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::asm;

@@ -1,0 +1,208 @@
+//! vaultd: owns the Vault disk (virtio-blk) and serves the object store to
+//! its clients. Requests that arrive together are committed together (one
+//! flush), and replies go out only after the data is durable.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use rt::proto::{Reader, Writer, vault as msg};
+use rt::{Bootstrap, Error, Handle, println};
+use vault::{BlockDevice, Change, Cond, Query, Vault};
+use virtio::blk::Blk;
+
+rt::entry!(main);
+
+struct Disk(Blk);
+
+impl BlockDevice for Disk {
+    fn sectors(&self) -> u64 {
+        self.0.sectors
+    }
+    fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), vault::Error> {
+        self.0.read(sector, buf).map_err(|_| vault::Error::Io)
+    }
+    fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), vault::Error> {
+        self.0.write(sector, buf).map_err(|_| vault::Error::Io)
+    }
+    fn flush(&mut self) -> Result<(), vault::Error> {
+        self.0.flush().map_err(|_| vault::Error::Io)
+    }
+}
+
+fn main(mut boot: Bootstrap) {
+    let dev = boot.take("device").expect("no vault disk");
+    let clients: Vec<Handle> = (0..8).filter_map(|i| boot.take(&alloc::format!("client{i}"))).collect();
+    let mut blk = match Blk::open(dev) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("vaultd: disk setup failed: {e:?}");
+            return;
+        }
+    };
+    let serial = blk.id();
+    let t0 = rt::now_us();
+    let mut vault = match Vault::open_or_format(Disk(blk), rt::random_u64(), rt::unix_time()) {
+        Ok((v, formatted)) => {
+            if formatted {
+                println!("vaultd: disk {serial:?} had no vault; formatted a new one");
+            }
+            v
+        }
+        Err(e) => {
+            println!("vaultd: cannot open vault: {e:?}");
+            return;
+        }
+    };
+    let s = vault.stats();
+    println!(
+        "vaultd: vault open on {serial:?}: {} objects, {} versions, {} KiB of {} MiB used (replayed in {} ms)",
+        s.objects,
+        s.versions,
+        s.used_bytes / 1024,
+        s.capacity_bytes >> 20,
+        (rt::now_us() - t0) / 1000
+    );
+
+    loop {
+        let Ok(i) = rt::wait(&clients, None) else { return };
+        let ch = clients[i];
+        let mut replies = Vec::new();
+        let mut wrote = false;
+        loop {
+            match rt::try_recv(ch) {
+                Ok((data, _)) => {
+                    let (reply, w) = handle(&mut vault, &data);
+                    wrote |= w;
+                    replies.push(reply);
+                }
+                Err(Error::ShouldWait) => break,
+                Err(_) => break,
+            }
+        }
+        if wrote {
+            if let Err(e) = vault.commit() {
+                println!("vaultd: commit failed: {e:?}");
+            }
+        }
+        for r in replies {
+            let _ = rt::send(ch, &r, &[]);
+        }
+    }
+}
+
+fn err(req: u32, e: impl core::fmt::Debug) -> Vec<u8> {
+    Writer::new(msg::ERROR).u32(msg::REQ, req).str(msg::ERROR_TEXT, &alloc::format!("{e:?}")).finish()
+}
+
+fn props(r: &Reader) -> Vec<(String, String)> {
+    msg::Object::read(r).props
+}
+
+fn handle(v: &mut Vault<Disk>, data: &[u8]) -> (Vec<u8>, bool) {
+    let Some(r) = Reader::new(data) else { return (err(0, "malformed"), false) };
+    let req = r.u32(msg::REQ).unwrap_or(0);
+    match r.kind {
+        msg::PUT => {
+            let change = Change {
+                id: r.u64(msg::ID),
+                ty: r.string(msg::TYPE),
+                props: props(&r),
+                content: r.get(msg::CONTENT).unwrap_or(&[]).to_vec(),
+                actor: r.string(msg::ACTOR),
+                cause: r.string(msg::CAUSE),
+                time: rt::unix_time(),
+                deleted: r.u8(msg::DELETED).unwrap_or(0) != 0,
+            };
+            match v.put(change) {
+                Ok((id, version)) => (Writer::new(msg::OK).u32(msg::REQ, req).u64(msg::ID, id).u32(msg::VERSION, version).finish(), true),
+                Err(e) => (err(req, e), false),
+            }
+        }
+        msg::GET => match v.get(r.u64(msg::ID).unwrap_or(0), r.u32(msg::VERSION)) {
+            Ok((m, content)) => {
+                let o = to_wire(r.u64(msg::ID).unwrap_or(0), &m, Some(content));
+                (o.write(Writer::new(msg::OBJECT).u32(msg::REQ, req)).finish(), false)
+            }
+            Err(e) => (err(req, e), false),
+        },
+        msg::QUERY => {
+            let mut q = Query {
+                ty: r.str(msg::TYPE).map(String::from),
+                text: r.str(msg::TEXT).map(String::from),
+                order_by: r.str(msg::ORDER).map(String::from),
+                desc: r.u8(msg::DESC).unwrap_or(0) != 0,
+                limit: r.u32(msg::LIMIT).unwrap_or(200) as usize,
+                conds: Vec::new(),
+            };
+            for (tag, c) in r.fields() {
+                if tag == msg::COND && !c.is_empty() {
+                    let parts: Vec<String> = c[1..].split(|&b| b == 0).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+                    let key = parts.first().cloned().unwrap_or_default();
+                    let val = parts.get(1).cloned().unwrap_or_default();
+                    q.conds.push(match c[0] {
+                        b'~' => Cond::Contains(key, val),
+                        b'[' => Cond::Range {
+                            key,
+                            lo: Some(val).filter(|s| !s.is_empty()),
+                            hi: parts.get(2).cloned().filter(|s| !s.is_empty()),
+                        },
+                        _ => Cond::Eq(key, val),
+                    });
+                }
+            }
+            let mut w = Writer::new(msg::RESULTS).u32(msg::REQ, req);
+            for (id, m) in v.query(&q) {
+                let item = to_wire(id, m, None).write(Writer::new(msg::OBJECT)).finish();
+                w = w.bytes(msg::ITEM, &item);
+            }
+            (w.finish(), false)
+        }
+        msg::HISTORY => {
+            let id = r.u64(msg::ID).unwrap_or(0);
+            let mut w = Writer::new(msg::RESULTS).u32(msg::REQ, req);
+            for m in v.history(id) {
+                w = w.bytes(msg::ITEM, &to_wire(id, m, None).write(Writer::new(msg::OBJECT)).finish());
+            }
+            (w.finish(), false)
+        }
+        msg::REVERT => match v.revert(r.str(msg::CAUSE).unwrap_or(""), r.str(msg::ACTOR).unwrap_or("user"), r.str(msg::NEW_CAUSE).unwrap_or("undo"), rt::unix_time()) {
+            Ok(rep) => (
+                Writer::new(msg::OK).u32(msg::REQ, req).u32(msg::COUNT, rep.reverted as u32).u32(msg::CONFLICTS, rep.conflicts as u32).finish(),
+                true,
+            ),
+            Err(e) => (err(req, e), false),
+        },
+        msg::STATS => {
+            let s = v.stats();
+            (
+                Writer::new(msg::OK)
+                    .u32(msg::REQ, req)
+                    .u64(msg::OBJECTS, s.objects as u64)
+                    .u64(msg::VERSIONS, s.versions as u64)
+                    .u64(msg::USED, s.used_bytes)
+                    .u64(msg::CAPACITY, s.capacity_bytes)
+                    .finish(),
+                false,
+            )
+        }
+        _ => (err(req, "unknown request"), false),
+    }
+}
+
+fn to_wire(id: u64, m: &vault::VersionMeta, content: Option<Vec<u8>>) -> msg::Object {
+    msg::Object {
+        id,
+        version: m.version,
+        ty: m.ty.clone(),
+        props: m.props.clone(),
+        content,
+        snippet: m.snippet.clone(),
+        actor: m.actor.clone(),
+        cause: m.cause.clone(),
+        time: m.time,
+        deleted: m.deleted,
+    }
+}

@@ -1,0 +1,226 @@
+//! Host tests, including power-cut injection: a simulated disk loses or tears
+//! unflushed writes at random points, and the reopened vault must contain
+//! exactly a committed prefix of history, never garbage.
+
+extern crate std;
+
+use super::*;
+use std::string::ToString;
+use std::vec::Vec;
+
+/// A disk that remembers which writes have been flushed.
+#[derive(Clone)]
+struct MemDisk {
+    durable: Vec<u8>,
+    pending: Vec<(u64, Vec<u8>)>,
+}
+
+impl MemDisk {
+    fn new(sectors: usize) -> Self {
+        MemDisk { durable: vec![0; sectors * SECTOR], pending: Vec::new() }
+    }
+
+    /// Power cut: keep the first `keep` unflushed writes, tear the next one
+    /// after `torn_bytes`, lose the rest.
+    fn crash(mut self, keep: usize, torn_bytes: usize) -> MemDisk {
+        let pending = core::mem::take(&mut self.pending);
+        for (i, (sector, data)) in pending.into_iter().enumerate() {
+            let at = sector as usize * SECTOR;
+            if i < keep {
+                self.durable[at..at + data.len()].copy_from_slice(&data);
+            } else if i == keep {
+                let n = torn_bytes.min(data.len());
+                self.durable[at..at + n].copy_from_slice(&data[..n]);
+            }
+        }
+        self
+    }
+}
+
+impl BlockDevice for MemDisk {
+    fn sectors(&self) -> u64 {
+        (self.durable.len() / SECTOR) as u64
+    }
+    fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), Error> {
+        let at = sector as usize * SECTOR;
+        buf.copy_from_slice(self.durable.get(at..at + buf.len()).ok_or(Error::Io)?);
+        // Reads see pending writes too (as a real disk cache would).
+        for (s, data) in &self.pending {
+            let (ws, we) = (*s as usize * SECTOR, *s as usize * SECTOR + data.len());
+            let (rs, re) = (at, at + buf.len());
+            let (lo, hi) = (ws.max(rs), we.min(re));
+            if lo < hi {
+                buf[lo - rs..hi - rs].copy_from_slice(&data[lo - ws..hi - ws]);
+            }
+        }
+        Ok(())
+    }
+    fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), Error> {
+        if sector as usize * SECTOR + buf.len() > self.durable.len() {
+            return Err(Error::Io);
+        }
+        self.pending.push((sector, buf.to_vec()));
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        for (sector, data) in core::mem::take(&mut self.pending) {
+            let at = sector as usize * SECTOR;
+            self.durable[at..at + data.len()].copy_from_slice(&data);
+        }
+        Ok(())
+    }
+}
+
+fn receipt(n: u32, cause: &str) -> Change {
+    Change {
+        id: None,
+        ty: "receipt".into(),
+        props: vec![
+            ("title".into(), std::format!("Receipt {n}")),
+            ("date".into(), std::format!("2026-{:02}-{:02}", 1 + n % 12, 1 + n % 28)),
+            ("amount".into(), std::format!("{}.{:02}", 5 + n * 3, n % 100)),
+        ],
+        content: std::format!("Store #{n}\nTotal: {}.{:02} EUR\n", 5 + n * 3, n % 100).into_bytes(),
+        actor: "import".into(),
+        cause: cause.into(),
+        time: 1_000 + n as u64,
+        deleted: false,
+    }
+}
+
+#[test]
+fn put_get_query_and_persist() {
+    let mut v = Vault::format(MemDisk::new(4096), 7, 1).unwrap();
+    let mut ids = Vec::new();
+    for n in 0..50 {
+        ids.push(v.put(receipt(n, "import/1")).unwrap().0);
+    }
+    v.commit().unwrap();
+    let (meta, content) = v.get(ids[3], None).unwrap();
+    assert_eq!(meta.prop("title"), Some("Receipt 3"));
+    assert!(std::str::from_utf8(&content).unwrap().contains("Total"));
+
+    // Summer receipts, most expensive first.
+    let q = Query {
+        ty: Some("receipt".into()),
+        conds: vec![Cond::Range { key: "date".into(), lo: Some("2026-06-01".into()), hi: Some("2026-08-31".into()) }],
+        order_by: Some("amount".into()),
+        desc: true,
+        ..Default::default()
+    };
+    let hits = v.query(&q);
+    assert!(!hits.is_empty());
+    assert!(hits.iter().all(|(_, m)| ("2026-06-01".."2026-09").contains(&m.prop("date").unwrap())));
+    let amounts: Vec<i128> = hits.iter().map(|(_, m)| as_number(m.prop("amount").unwrap()).unwrap()).collect();
+    assert!(amounts.windows(2).all(|w| w[0] >= w[1]), "numeric ordering");
+
+    // Text search over the snippet.
+    let q = Query { text: Some("store #42".into()), ..Default::default() };
+    assert_eq!(v.query(&q).len(), 1);
+
+    // Reopen from the same disk: identical state.
+    let before = v.stats();
+    let disk = v.into_device();
+    let mut v2 = Vault::open(disk, 9).unwrap();
+    assert_eq!(v2.stats().objects, before.objects);
+    assert_eq!(v2.get(ids[49], None).unwrap().0.prop("title"), Some("Receipt 49"));
+}
+
+#[test]
+fn versions_and_revert_by_cause() {
+    let mut v = Vault::format(MemDisk::new(4096), 3, 1).unwrap();
+    let a = v.put(receipt(1, "turn1")).unwrap().0;
+    let b = v.put(receipt(2, "turn1")).unwrap().0;
+    // turn2 edits a and creates c.
+    let mut edit = receipt(1, "turn2");
+    edit.id = Some(a);
+    edit.props[0].1 = "Receipt 1 (renamed)".into();
+    v.put(edit).unwrap();
+    let c = v.put(receipt(3, "turn2")).unwrap().0;
+    v.commit().unwrap();
+    assert_eq!(v.changes_by("turn2").len(), 2);
+
+    let r = v.revert("turn2", "user", "undo:turn2", 50).unwrap();
+    assert_eq!(r, RevertReport { reverted: 2, conflicts: 0 });
+    assert_eq!(v.latest(a).unwrap().prop("title"), Some("Receipt 1"));
+    assert!(v.latest(c).unwrap().deleted);
+    assert!(!v.latest(b).unwrap().deleted);
+    assert_eq!(v.history(a).len(), 3); // created, edited, restored
+
+    // Undo the undo.
+    v.revert("undo:turn2", "user", "redo", 51).unwrap();
+    assert_eq!(v.latest(a).unwrap().prop("title"), Some("Receipt 1 (renamed)"));
+    assert!(!v.latest(c).unwrap().deleted);
+
+    // A later edit by someone else turns the old cause into a conflict.
+    let mut later = receipt(2, "turn3");
+    later.id = Some(b);
+    v.put(later).unwrap();
+    let r = v.revert("turn1", "user", "undo:turn1", 60).unwrap();
+    assert_eq!(r.conflicts, 2); // a (changed by redo) and b (changed by turn3)
+}
+
+#[test]
+fn power_cut_injection() {
+    // Build a history of committed batches, then crash at every point inside
+    // an uncommitted batch, including torn writes.
+    let mut seed = 0x1234_5678u64;
+    let mut rand = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let base = {
+        let mut v = Vault::format(MemDisk::new(8192), 11, 1).unwrap();
+        for n in 0..20 {
+            v.put(receipt(n, "committed")).unwrap();
+        }
+        v.commit().unwrap();
+        v.into_device()
+    };
+    for trial in 0..200 {
+        let mut v = Vault::open(base.clone(), 1).unwrap();
+        let batch = 1 + (rand() % 8) as usize;
+        for n in 0..batch {
+            let mut c = receipt(100 + n as u32, "uncommitted");
+            c.content.extend(core::iter::repeat_n(b'x', (rand() % 3000) as usize));
+            v.put(c).unwrap();
+        }
+        let disk = v.into_device();
+        let keep = (rand() % (batch as u64 + 1)) as usize;
+        let torn = (rand() % 4096) as usize;
+        let crashed = disk.crash(keep, torn);
+        let v2 = Vault::open(crashed, 2).unwrap_or_else(|e| panic!("trial {trial}: reopen failed: {e:?}"));
+        let committed = v2.query(&Query { conds: vec![], ..Default::default() });
+        let n_committed = committed.iter().filter(|(_, m)| m.cause == "committed").count();
+        let n_after = committed.iter().filter(|(_, m)| m.cause == "uncommitted").count();
+        assert_eq!(n_committed, 20, "trial {trial}: committed data lost");
+        assert!(n_after <= keep + 1, "trial {trial}: more records than were written");
+        // Everything recovered is intact and readable.
+        let mut v2 = v2;
+        let ids: Vec<u64> = v2.query(&Query::default()).iter().map(|(id, _)| *id).collect();
+        for id in ids {
+            let (m, content) = v2.get(id, None).unwrap();
+            assert_eq!(content.len(), m.content_len as usize);
+        }
+        // And the log is still writable after recovery.
+        v2.put(receipt(999, "after-crash")).unwrap();
+        v2.commit().unwrap();
+        let reopened = Vault::open(v2.into_device(), 3).unwrap();
+        assert_eq!(reopened.query(&Query { text: Some("Receipt 999".to_string()), ..Default::default() }).len(), 1);
+    }
+}
+
+#[test]
+fn reformat_hides_old_log() {
+    let mut v = Vault::format(MemDisk::new(2048), 5, 1).unwrap();
+    for n in 0..10 {
+        v.put(receipt(n, "old")).unwrap();
+    }
+    v.commit().unwrap();
+    let disk = v.into_device();
+    let v = Vault::format(disk, 6, 2).unwrap();
+    let v = Vault::open(v.into_device(), 7).unwrap();
+    assert_eq!(v.stats().versions, 0);
+}

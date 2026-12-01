@@ -25,7 +25,8 @@ pub enum ClaudeEvent {
     LinkReady { suite: &'static str, ms: u64 },
     Started,
     Text(String),
-    Done { stop_reason: String, output_tokens: i64, text: String },
+    /// `user` and `assistant` are the exact API messages of the turn.
+    Done { stop_reason: String, output_tokens: i64, text: String, user: Value, assistant: Value },
     Error(String),
 }
 
@@ -53,6 +54,11 @@ impl Claude {
         // proxy can substitute the real one, so the guest never holds it.
         let key = key.map(|k| k.trim().to_string()).unwrap_or_else(|| String::from("atrium-placeholder"));
         Claude { https, key, history: Vec::new(), waiting: VecDeque::new(), inflight: None }
+    }
+
+    /// Restores a conversation saved in the Vault (append-only, unchanged).
+    pub fn restore(&mut self, messages: Vec<Value>) {
+        self.history = messages;
     }
 
     pub fn has_real_key(&self) -> bool {
@@ -181,14 +187,15 @@ impl Claude {
                     let stream = self.inflight.take().unwrap();
                     let keep = stream.response.keep_alive();
                     if stream.response.status == 200 {
-                        self.history.push(Value::obj(vec![
-                            ("role", "assistant".into()),
-                            ("content", Value::Array(stream.blocks)),
-                        ]));
+                        let assistant = Value::obj(vec![("role", "assistant".into()), ("content", Value::Array(stream.blocks))]);
+                        let user = self.history.last().cloned().unwrap_or(Value::Null);
+                        self.history.push(assistant.clone());
                         out.push(ClaudeEvent::Done {
                             stop_reason: stream.stop_reason,
                             output_tokens: stream.output_tokens,
                             text: stream.text,
+                            user,
+                            assistant,
                         });
                     } else {
                         self.history.pop();

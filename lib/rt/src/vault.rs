@@ -1,0 +1,168 @@
+//! Client side of vaultd's protocol. Calls are synchronous: the Vault is a
+//! local service, so a round trip takes milliseconds.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use crate::proto::vault::{self as msg, Object};
+use crate::proto::{Reader, Writer};
+use crate::{Error, Handle};
+
+pub struct VaultClient {
+    ch: Handle,
+    next: u32,
+}
+
+pub struct QuerySpec<'a> {
+    pub ty: Option<&'a str>,
+    /// (op, key, value, hi): op is '=', '~' (contains) or '[' (range).
+    pub conds: Vec<(u8, &'a str, &'a str, Option<&'a str>)>,
+    pub text: Option<&'a str>,
+    pub order_by: Option<&'a str>,
+    pub desc: bool,
+    pub limit: u32,
+}
+
+impl Default for QuerySpec<'_> {
+    fn default() -> Self {
+        QuerySpec { ty: None, conds: Vec::new(), text: None, order_by: None, desc: false, limit: 200 }
+    }
+}
+
+impl VaultClient {
+    pub fn new(ch: Handle) -> Self {
+        VaultClient { ch, next: 1 }
+    }
+
+    fn call(&mut self, kind: u8, build: impl FnOnce(Writer) -> Writer) -> Result<Vec<u8>, String> {
+        self.next += 1;
+        let req = self.next;
+        let m = build(Writer::new(kind).u32(msg::REQ, req)).finish();
+        crate::send(self.ch, &m, &[]).map_err(|e| alloc::format!("vault unreachable: {e:?}"))?;
+        loop {
+            match crate::try_recv(self.ch) {
+                Ok((data, _)) => {
+                    let Some(r) = Reader::new(&data) else { continue };
+                    if r.u32(msg::REQ) != Some(req) {
+                        continue;
+                    }
+                    if r.kind == msg::ERROR {
+                        return Err(r.string(msg::ERROR_TEXT));
+                    }
+                    return Ok(data);
+                }
+                Err(Error::ShouldWait) => {
+                    crate::wait(&[self.ch], Some(10_000_000)).map_err(|e| alloc::format!("vault timeout: {e:?}"))?;
+                }
+                Err(e) => return Err(alloc::format!("vault channel: {e:?}")),
+            }
+        }
+    }
+
+    /// Writes many objects in one pipelined burst (vaultd commits them
+    /// together). Returns the new ids in order.
+    pub fn put_many(&mut self, items: &[(&str, Vec<(String, String)>, Vec<u8>)], actor: &str, cause: &str) -> Result<Vec<u64>, String> {
+        let first = self.next + 1;
+        for (ty, props, content) in items {
+            self.next += 1;
+            let mut w = Writer::new(msg::PUT).u32(msg::REQ, self.next).str(msg::TYPE, ty);
+            for (k, v) in props {
+                w = w.str(msg::KEY, k).str(msg::VALUE, v);
+            }
+            let m = w.bytes(msg::CONTENT, content).str(msg::ACTOR, actor).str(msg::CAUSE, cause).finish();
+            crate::send(self.ch, &m, &[]).map_err(|e| alloc::format!("vault unreachable: {e:?}"))?;
+        }
+        let mut ids = alloc::vec![0u64; items.len()];
+        let mut got = 0;
+        while got < items.len() {
+            match crate::try_recv(self.ch) {
+                Ok((data, _)) => {
+                    let Some(r) = Reader::new(&data) else { continue };
+                    let Some(req) = r.u32(msg::REQ) else { continue };
+                    if req < first || req > self.next {
+                        continue;
+                    }
+                    if r.kind == msg::ERROR {
+                        return Err(r.string(msg::ERROR_TEXT));
+                    }
+                    ids[(req - first) as usize] = r.u64(msg::ID).unwrap_or(0);
+                    got += 1;
+                }
+                Err(Error::ShouldWait) => {
+                    crate::wait(&[self.ch], Some(30_000_000)).map_err(|e| alloc::format!("vault timeout: {e:?}"))?;
+                }
+                Err(e) => return Err(alloc::format!("vault channel: {e:?}")),
+            }
+        }
+        Ok(ids)
+    }
+
+    pub fn put(
+        &mut self,
+        id: Option<u64>,
+        ty: &str,
+        props: &[(&str, &str)],
+        content: &[u8],
+        actor: &str,
+        cause: &str,
+    ) -> Result<(u64, u32), String> {
+        let data = self.call(msg::PUT, |mut w| {
+            if let Some(id) = id {
+                w = w.u64(msg::ID, id);
+            }
+            w = w.str(msg::TYPE, ty);
+            for (k, v) in props {
+                w = w.str(msg::KEY, k).str(msg::VALUE, v);
+            }
+            w.bytes(msg::CONTENT, content).str(msg::ACTOR, actor).str(msg::CAUSE, cause)
+        })?;
+        let r = Reader::new(&data).unwrap();
+        Ok((r.u64(msg::ID).unwrap_or(0), r.u32(msg::VERSION).unwrap_or(0)))
+    }
+
+    pub fn get(&mut self, id: u64) -> Result<Object, String> {
+        let data = self.call(msg::GET, |w| w.u64(msg::ID, id))?;
+        Ok(Object::read(&Reader::new(&data).unwrap()))
+    }
+
+    pub fn query(&mut self, q: &QuerySpec) -> Result<Vec<Object>, String> {
+        let data = self.call(msg::QUERY, |mut w| {
+            if let Some(t) = q.ty {
+                w = w.str(msg::TYPE, t);
+            }
+            for (op, k, v, hi) in &q.conds {
+                w = w.bytes(msg::COND, &msg::cond(*op, k, v, *hi));
+            }
+            if let Some(t) = q.text {
+                w = w.str(msg::TEXT, t);
+            }
+            if let Some(o) = q.order_by {
+                w = w.str(msg::ORDER, o).u8(msg::DESC, q.desc as u8);
+            }
+            w.u32(msg::LIMIT, q.limit)
+        })?;
+        let r = Reader::new(&data).unwrap();
+        Ok(r.fields()
+            .filter(|(t, _)| *t == msg::ITEM)
+            .filter_map(|(_, item)| Reader::new(item).map(|ir| Object::read(&ir)))
+            .collect())
+    }
+
+    /// Undoes everything `cause` did; returns (reverted, conflicts).
+    pub fn revert(&mut self, cause: &str, actor: &str, new_cause: &str) -> Result<(u32, u32), String> {
+        let data = self.call(msg::REVERT, |w| w.str(msg::CAUSE, cause).str(msg::ACTOR, actor).str(msg::NEW_CAUSE, new_cause))?;
+        let r = Reader::new(&data).unwrap();
+        Ok((r.u32(msg::COUNT).unwrap_or(0), r.u32(msg::CONFLICTS).unwrap_or(0)))
+    }
+
+    /// (objects, versions, used bytes, capacity bytes)
+    pub fn stats(&mut self) -> Result<(u64, u64, u64, u64), String> {
+        let data = self.call(msg::STATS, |w| w)?;
+        let r = Reader::new(&data).unwrap();
+        Ok((
+            r.u64(msg::OBJECTS).unwrap_or(0),
+            r.u64(msg::VERSIONS).unwrap_or(0),
+            r.u64(msg::USED).unwrap_or(0),
+            r.u64(msg::CAPACITY).unwrap_or(0),
+        ))
+    }
+}

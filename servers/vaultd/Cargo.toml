@@ -1,0 +1,15 @@
+[package]
+name = "vaultd"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rt = { path = "../../lib/rt" }
+virtio = { path = "../../lib/virtio" }
+vault = { path = "../../lib/vault" }
+
+[[bin]]
+name = "vaultd"
+test = false
+bench = false

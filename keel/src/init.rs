@@ -56,6 +56,9 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
     let (ui_glass, ui_conductor) = channel_handles();
     let (events_driver, events_conductor) = channel_handles();
     let (sockets_netd, sockets_conductor) = channel_handles();
+    let (vault_server, vault_conductor) = channel_handles();
+    let (vault_server_media, vault_media) = channel_handles();
+    let (media_events, media_conductor) = channel_handles();
 
     // glass: the framebuffer, write-combined.
     if info.has_framebuffer != 0 {
@@ -83,8 +86,31 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
         None => kprintln!("no virtio keyboard found; input disabled"),
     }
 
-    // netd: the first virtio network card.
     let mut conductor_handles = vec![("ui", ui_conductor), ("input", events_conductor)];
+
+    // vaultd: the first modern virtio disk holds the Vault.
+    let disks: Vec<&Arc<PciDevice>> = devices.iter().filter(|d| d.vendor == 0x1AF4 && d.device == 0x1042).collect();
+    let have_vault = match disks.first().and_then(|d| device_handle(d)) {
+        Some(dev) => {
+            start_one(&bundle, "vaultd", vec![("device", dev), ("client0", vault_server), ("client1", vault_server_media)], vec![]);
+            conductor_handles.push(("vault", vault_conductor));
+            true
+        }
+        None => {
+            kprintln!("no Vault disk found; nothing will persist");
+            false
+        }
+    };
+
+    // mediad: a second disk stands in for removable media (a USB stick).
+    if have_vault {
+        if let Some(dev) = disks.get(1).and_then(|d| device_handle(d)) {
+            start_one(&bundle, "mediad", vec![("device", dev), ("vault", vault_media), ("events", media_events)], vec![]);
+            conductor_handles.push(("media", media_conductor));
+        }
+    }
+
+    // netd: the first virtio network card.
     match devices.iter().find(|d| d.vendor == 0x1AF4 && d.device == 0x1041).and_then(device_handle) {
         Some(dev) => {
             start_one(&bundle, "netd", vec![("device", dev), ("sockets", sockets_netd)], vec![]);
