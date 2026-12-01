@@ -17,7 +17,7 @@ One rule makes it feel fast despite a cloud model: **never make the person wait 
 
 ## 2. What it feels like
 
-**First boot.** In under a second from firmware handoff, a warm, empty screen shows one line: *"Hi, I'm Claude. Let's set things up."* Setup is a conversation: language, keyboard, network (Ethernet configures itself), API sign-in, and a disk-encryption passphrase. The passphrase is typed into the Seal, so Claude never sees it.
+**First boot.** In under a second from firmware handoff, a warm, empty screen shows one line: *"Hi, I'm Claude. Let's set things up."* Setup is a conversation: language, keyboard, network (Ethernet configures itself), connecting a Claude account, and a disk-encryption passphrase. The account is the person's Claude plan where Anthropic allows it, or a Claude Console (API) account (§5.8, "Accounts"). The passphrase is typed into the Seal, so Claude never sees it.
 
 **The Atrium** is the only "desktop":
 
@@ -71,7 +71,8 @@ One rule makes it feel fast despite a cloud model: **never make the person wait 
 ## 4. Architecture
 
 ```
-          Claude API — Messages · streaming · caching · web search/fetch · MCP · Files · Batches
+   Claude — through the person's Claude plan (once approved, §5.8) or the Claude API
+          Messages · streaming · caching · web search/fetch · MCP · Files · Batches
                                          ▲  TLS 1.3 · HTTP/2 · SSE
 ┌────────────────────────────────────────┼─────────────────────────────────────────┐
 │ Atrium shell — Prompt · Workstreams · Canvas · Seal strip                        │
@@ -164,7 +165,7 @@ One rule makes it feel fast despite a cloud model: **never make the person wait 
   - perceptual hashes for near-duplicate photos
 - **Queries:** Claude sends a small typed query through `vault.query`, for example `type:photo taken:2026-03-12..18 near:"Lisbon" order:taken`, and a local planner executes it.
 - **The journal** stamps every change with actor, workstream and turn. That is what powers undo-by-cause, time travel, and "how did this doc change?".
-- **Enrichment:** on import, Claude Haiku 5.5 writes a description, entities, dates, places, OCR text and tags for each object. Bulk imports go through the Batches API at half price. These props are marked as Claude-authored, and they make plain local search semantic. The cost is roughly $1–3 per 10,000 photos. Local-only objects are never sent; they are indexed from local signals such as EXIF, size and date.
+- **Enrichment:** on import, Claude Haiku 5.5 writes a description, entities, dates, places, OCR text and tags for each object. Bulk imports go through the Batches API at half price. These props are marked as Claude-authored, and they make plain local search semantic. The cost is roughly $1–3 per 10,000 photos on the API. Under a Claude plan, bulk enrichment isn't ordinary interactive use, so it runs locally or on an API account instead (§5.8, "Accounts"). Local-only objects are never sent; they are indexed from local signals such as EXIF, size and date.
 - **Claude sees cards, not contents.** It gets compact object cards (id, type, title, summary, key props) and calls `vault.read` only when it needs the content. That keeps context small and private.
 - **Files still exist only at the edges:** USB/SD import and export (our FAT32/exFAT codec, written from Microsoft's published exFAT spec), connector attachments and web downloads. Import turns files into objects. Export has Claude produce sensibly named files.
 
@@ -249,7 +250,36 @@ State changes such as screen contents, selection and time are appended as **mid-
 | `inference_geo` | Data-residency setting |
 | Managed Agents (optional) | Tasks that keep running while the machine sleeps. Opt-in, because data moves to the cloud |
 
-**Cost:** an Opus 5.5 turn with a cached prefix of about 20k tokens costs roughly 2–4¢, so a heavy day of use costs a few dollars. A visible budget governor shows spend per workstream and per Task.
+**Cost:** on the API, an Opus 5.5 turn with a cached prefix of about 20k tokens costs roughly 2–4¢, so a heavy day of use costs a few dollars. A visible budget governor shows spend per workstream and per Task. Under a Claude plan there is no per-turn bill, so the governor shows how much of the plan's usage is left instead.
+
+#### Accounts: Claude plans and the API
+Most people pay for Claude with a plan (Pro, Max, Ultra, Team or Enterprise), not per API token. An OS that works only with an API key asks them to pay a second time, in a way they don't know how to budget. So Atrium treats "your Claude account" as one setting with several ways to connect. The Conductor doesn't care which one is in use:
+
+| Connection | For | Billed to | Status |
+|---|---|---|---|
+| **Claude plan** (signing in with a Claude account) | People who already subscribe | Their plan, within its usage limits | Needs Anthropic's approval (below) |
+| **Claude Console account** (Claude API) | Pay-as-you-go users, developers, organizations | The Console organization, per token | Works now |
+| **Cloud provider** (Amazon Bedrock, Google Cloud, Microsoft Foundry) | Organizations that buy Claude there | The provider | Later: needs each provider's request signing |
+
+**What Anthropic's terms allow (checked Dec 2026).** These quotes are from the Claude Code "Legal and compliance" page and the Agent SDK overview:
+- Signing in with a Claude account (OAuth) "is intended exclusively for purchasers of Claude Free, Pro, Max, Ultra, Team, and Enterprise subscription plans and is designed to support ordinary use of Claude Code and other native Anthropic applications."
+- "Anthropic does not permit third-party developers to offer Claude.ai login into their own applications, or to route requests through Free, Pro, Max, or Ultra plan credentials on behalf of their users." The Agent SDK page qualifies this with "unless previously approved".
+- "Developers may not collect, store, or intermediate Claude.ai credentials or session tokens — sign-in to a Claude account must complete through Anthropic's own flow."
+- Developers building products "should use API key authentication through Claude Console or a supported cloud provider."
+
+**So plan sign-in is a business decision, not an engineering one.** Atrium may offer it only with Anthropic's approval or a partnership. The design keeps it ready to switch on, and nothing else depends on it.
+
+**Plan sign-in, if Anthropic approves it:**
+- **Sign-in happens in Anthropic's flow, never in Atrium's.** Atrium has no browser. The Seal shows a QR code and a short code, and the person finishes signing in on their phone, in Anthropic's flow. Atrium never sees the password, and the resulting token never enters Claude's context: it is held like the Vault passphrase, below the conductor.
+- **Plan limits become part of the interface.** The Seal strip shows how much of the plan's usage is left. As the limit nears, Atrium shifts work to Reflex and local search and lowers effort. It says so; it doesn't silently get worse.
+- **Plans assume ordinary, individual use.** Bulk enrichment of a 10,000-photo import and scheduled background Tasks are not that. Under a plan, Atrium runs them locally (the shipped import heuristics), defers them, or offers to run them on an API account if the person has one.
+- **API-only features degrade gracefully.** Batches, Managed Agents and the Files API may not be available through a plan. Without Batches, enrichment stays local or trickles. Without Managed Agents, Tasks run only while the machine is on. The exact set depends on what the approval covers.
+
+**Until then, what a subscriber can do:**
+1. **Connect a Console account as well.** Setup explains plainly that this is billed per use, separately from the plan, and shows an estimated monthly cost from the budget governor. The API key is typed into the Seal or read from a file on a USB stick, never through the Prompt, so Claude never sees it. Signing in to a Console account without copying a key (as Anthropic's `ant` CLI does) is worth raising in the same conversation with Anthropic.
+2. **Run Claude Code itself.** Anthropic permits running the unmodified Claude Code binary inside another product, with each person signing in with their own plan through Claude Code's own flow (under the Commercial Terms). Atrium could then expose the Vault and Surfaces to it as an MCP server. But Claude Code runs on Linux, macOS or Windows, so on Atrium it would need a Linux virtual machine: a hypervisor in Keel and a Linux kernel in the image. That breaks the no-open-source rule. It's the fallback if approval never comes, and only by your decision; confirm the arrangement with Anthropic before relying on it.
+
+**In the code today:** the Claude link sends a Console API key (`x-api-key`). Supporting short-lived bearer tokens (`Authorization: Bearer`, refreshed by the broker) is a small change. The real work is the sign-in flow and the plan-aware interface above.
 
 ### 5.9 Weft: code Claude writes on the device
 - **Why it exists:** Claude needs real logic that runs locally, quickly, offline and safely: batch photo operations, parsers, calculators, data transforms and Surface event handlers. rustc and LLVM can't ship because they are open source, so Atrium has its own small language and compiler.
@@ -351,7 +381,7 @@ Tests and tooling add about as much again. Wi-Fi, Bluetooth, AMD and video add a
 
 ## 11. Risks and the genuinely hard parts
 1. **The web.** A real browser engine is a multi-year project of millions of lines, so Atrium ships none. Instead, Claude's web search and fetch feed native reader Surfaces, and services come through MCP connectors. JavaScript-heavy web apps (banking portals, Figma, Docs editing) still won't work. **This is the biggest product risk.**
-2. **Cloud dependence and cost.** Offline, Reflex mode is the floor. Caching, per-turn effort and budgets keep cost down.
+2. **Cloud dependence, cost and access terms.** Offline, Reflex mode is the floor. Caching, per-turn effort and budgets keep cost down. Most people pay for Claude through a plan, and a third-party OS may use plans only with Anthropic's approval (§5.8, "Accounts"). Without that approval, Atrium asks people who already pay for Claude to pay again, per token. **Of the risks here, only the web is bigger.**
 3. **Prompt injection against an agent with OS powers.** It can be contained (taint tracking, the Seal, reversibility) but not solved.
 4. **From-scratch crypto and TLS.** This is the highest-stakes code. It needs test vectors, timing tests and an external audit before any real data.
 5. **Hardware breadth.** ACPI quirks, s2idle power efficiency and Wi-Fi all hurt; the answer is a short certified hardware list.
@@ -366,6 +396,7 @@ Tests and tooling add about as much again. Wi-Fi, Bluetooth, AMD and video add a
 | Languages | Rust, assembly and GPU ISA; Rust `core` allowed | Purist `no_core` |
 | Kernel | Capability microkernel with user-space drivers | Monolithic (faster to write, less contained) |
 | Where Claude runs | Cloud API, no local LLM. Claude weights aren't distributable, and a non-Claude local model would break "Claude-first" | None |
+| How people pay for Claude | Both. A Claude Console (API) account works now. Plan sign-in is built ready to switch on, and ships only with Anthropic's approval | API only (simpler, but most Claude users would pay twice); or Claude Code in a Linux VM (breaks the no-open-source rule) |
 | Models | Opus 5.5 for the shell, Haiku 5.5 for background enrichment, Fable 5.2 opt-in | Opus everywhere, or Sonnet 5.5 for the shell to save cost |
 | Web | No browser; the web comes through Claude and MCP | Build a no-JS HTML/CSS renderer later |
 | Users | One user per device | Multiple users |
