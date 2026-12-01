@@ -42,7 +42,7 @@ pub fn model(sh: &Shell, said: &str, answer: &str) -> Model {
         cards: sh.canvas.iter().take(3).map(card).collect(),
         placeholder: "ask anything, or type @ to reference something…".into(),
         seal_grants: format!(
-            "Claude may: read the Vault · change this workstream's things (≤{} objects{})",
+            "Claude may: read the Vault · change up to {} things in this workstream ({})",
             d.max_objects,
             if d.delete { "" } else { ", no deletes" }
         ),

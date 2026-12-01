@@ -144,3 +144,15 @@ so Claude never gets a write tool without mediation. Point 3 at kernel level goe
 M2. This model is the 2000s DIFC research lineage applied to agents. That's worth
 saying out loud; it isn't new, but it has never been the *central* abstraction of a
 shipping OS.
+
+### As built in M1.3
+Points 1, 2 (broker-level), 4 and 5 are implemented. Two deviations from the plan:
+- **The chord goes from inputd straight to the broker**, not through glass.
+  The broker decides what the Seal shows, so it knows a prompt is on screen
+  when the chord arrives.
+- **glass enforces the Seal by channel identity.** Only the broker's channel
+  may set the Seal, the timeline or the canvas. Keel hands that channel only to
+  the broker, so no new kernel mechanism was needed.
+
+Point 3 (taint) lives in the broker. The broker sees every read the model's
+context could contain, so it can label the turn. Kernel labels remain M2.

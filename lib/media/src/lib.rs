@@ -49,3 +49,29 @@ pub fn digest(content: &[u8]) -> String {
     }
     alloc::format!("{h:016x}")
 }
+
+/// Finds byte-identical duplicates across an import: the earliest-modified
+/// copy is the original (ties go to the first path). Fed in one pass, asked
+/// in a second, so mediad needs no more memory than one digest per file.
+#[derive(Default)]
+pub struct Dedupe {
+    first: alloc::collections::BTreeMap<String, (String, String)>,
+}
+
+impl Dedupe {
+    pub fn see(&mut self, digest: &str, modified: &str, path: &str) {
+        let key = (String::from(modified), String::from(path));
+        match self.first.get_mut(digest) {
+            Some(e) if key < *e => *e = key,
+            Some(_) => {}
+            None => {
+                self.first.insert(String::from(digest), key);
+            }
+        }
+    }
+
+    /// The original's path if `path` is a duplicate of it.
+    pub fn original_of(&self, digest: &str, path: &str) -> Option<&str> {
+        self.first.get(digest).map(|(_, p)| p.as_str()).filter(|p| *p != path)
+    }
+}

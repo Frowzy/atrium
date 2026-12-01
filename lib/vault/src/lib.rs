@@ -3,8 +3,10 @@
 //!
 //! On disk it is an append-only log of checksummed records after a small
 //! superblock. Every change (including deletes and undos) is a new version, so
-//! nothing is ever overwritten; recovery scans the log and stops at the first
-//! record that is torn, stale (other format epoch) or out of sequence.
+//! nothing is ever overwritten. Records are chained (each carries part of its
+//! predecessor's checksum) and grouped by commit records: recovery replays
+//! the log up to the last commit and drops everything after it, so a commit
+//! (for example one changeset) survives a power cut entirely or not at all.
 //! The in-memory index holds every version's metadata; contents stay on disk.
 #![no_std]
 
@@ -19,10 +21,11 @@ use crypto::sha2::Sha256;
 pub const SECTOR: usize = 512;
 const SUPER_MAGIC: &[u8; 8] = b"ATRVAULT";
 const RECORD_MAGIC: &[u8; 4] = b"VREC";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const LOG_START: u64 = 8;
 const HEADER: usize = 48;
 const KIND_VERSION: u8 = 1;
+const KIND_COMMIT: u8 = 2;
 pub const MAX_CONTENT: usize = 8 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +103,14 @@ pub struct Query {
     pub limit: usize,
 }
 
+/// See [`Vault::mark`].
+#[derive(Clone, Copy, Debug)]
+pub struct Mark {
+    sector: u64,
+    seq: u64,
+    chain: u32,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RevertReport {
     pub reverted: usize,
@@ -120,6 +131,8 @@ pub struct Vault<D: BlockDevice> {
     epoch: u64,
     next_sector: u64,
     next_seq: u64,
+    /// Low bits of the last record's checksum, stored in the next record.
+    chain: u32,
     rng: u64,
     objects: BTreeMap<u64, Vec<VersionMeta>>,
 }
@@ -219,13 +232,15 @@ impl<D: BlockDevice> Vault<D> {
         sb[32..48].copy_from_slice(&c);
         dev.write(0, &sb)?;
         dev.flush()?;
-        Ok(Vault { dev, epoch, next_sector: LOG_START, next_seq: 1, rng: seed ^ 0x9E37_79B9_7F4A_7C15, objects: BTreeMap::new() })
+        Ok(Vault { dev, epoch, next_sector: LOG_START, next_seq: 1, chain: 0, rng: seed ^ 0x9E37_79B9_7F4A_7C15, objects: BTreeMap::new() })
     }
 
     fn superblock_valid(dev: &mut D) -> Result<bool, Error> {
         let mut sb = [0u8; SECTOR];
         dev.read(0, &mut sb)?;
-        Ok(&sb[0..8] == SUPER_MAGIC && checksum(&[&sb[0..32]]) == sb[32..48])
+        Ok(&sb[0..8] == SUPER_MAGIC
+            && checksum(&[&sb[0..32]]) == sb[32..48]
+            && u32::from_le_bytes(sb[8..12].try_into().unwrap()) == FORMAT_VERSION)
     }
 
     /// Opens the vault on `dev`, formatting the disk first if it has none.
@@ -242,11 +257,11 @@ impl<D: BlockDevice> Vault<D> {
     pub fn open(mut dev: D, seed: u64) -> Result<Self, Error> {
         let mut sb = [0u8; SECTOR];
         dev.read(0, &mut sb)?;
-        if &sb[0..8] != SUPER_MAGIC || checksum(&[&sb[0..32]]) != sb[32..48] {
+        if &sb[0..8] != SUPER_MAGIC || checksum(&[&sb[0..32]]) != sb[32..48] || u32::from_le_bytes(sb[8..12].try_into().unwrap()) != FORMAT_VERSION {
             return Err(Error::NotFormatted);
         }
         let epoch = u64::from_le_bytes(sb[16..24].try_into().unwrap());
-        let mut v = Vault { dev, epoch, next_sector: LOG_START, next_seq: 1, rng: seed | 1, objects: BTreeMap::new() };
+        let mut v = Vault { dev, epoch, next_sector: LOG_START, next_seq: 1, chain: 0, rng: seed | 1, objects: BTreeMap::new() };
         v.replay()?;
         Ok(v)
     }
@@ -254,11 +269,15 @@ impl<D: BlockDevice> Vault<D> {
     fn replay(&mut self) -> Result<(), Error> {
         let total = self.dev.sectors();
         let mut first = [0u8; SECTOR];
-        while self.next_sector < total {
-            self.dev.read(self.next_sector, &mut first)?;
+        // Versions since the last commit record, and where that commit ended.
+        let mut pending: Vec<(u64, VersionMeta)> = Vec::new();
+        let (mut sector, mut seq, mut chain) = (self.next_sector, self.next_seq, self.chain);
+        while sector < total {
+            self.dev.read(sector, &mut first)?;
             if &first[0..4] != RECORD_MAGIC
                 || u64::from_le_bytes(first[4..12].try_into().unwrap()) != self.epoch
-                || u64::from_le_bytes(first[12..20].try_into().unwrap()) != self.next_seq
+                || u64::from_le_bytes(first[12..20].try_into().unwrap()) != seq
+                || u32::from_le_bytes(first[28..32].try_into().unwrap()) != chain
             {
                 break;
             }
@@ -267,21 +286,28 @@ impl<D: BlockDevice> Vault<D> {
                 break;
             }
             let sectors = (HEADER + len).div_ceil(SECTOR) as u64;
-            if self.next_sector + sectors > total {
+            if sector + sectors > total {
                 break;
             }
             let mut rec = vec![0u8; sectors as usize * SECTOR];
-            self.dev.read(self.next_sector, &mut rec)?;
+            self.dev.read(sector, &mut rec)?;
             let payload = &rec[HEADER..HEADER + len];
             if checksum(&[&rec[0..32], payload]) != rec[32..48] {
                 break; // torn write: the log ends here
             }
-            if rec[20] == KIND_VERSION {
-                let (id, meta) = Self::decode(payload, self.next_sector)?;
-                self.objects.entry(id).or_default().push(meta);
+            chain = u32::from_le_bytes(rec[32..36].try_into().unwrap());
+            sector += sectors;
+            seq += 1;
+            match rec[20] {
+                KIND_VERSION => pending.push(Self::decode(payload, sector - sectors)?),
+                KIND_COMMIT => {
+                    for (id, meta) in pending.drain(..) {
+                        self.objects.entry(id).or_default().push(meta);
+                    }
+                    (self.next_sector, self.next_seq, self.chain) = (sector, seq, chain);
+                }
+                _ => {}
             }
-            self.next_sector += sectors;
-            self.next_seq += 1;
         }
         Ok(())
     }
@@ -370,21 +396,7 @@ impl<D: BlockDevice> Vault<D> {
         let content_at = (HEADER + p.len()) as u32;
         p.extend_from_slice(&change.content);
 
-        let sectors = (HEADER + p.len()).div_ceil(SECTOR) as u64;
-        if self.next_sector + sectors > self.dev.sectors() {
-            return Err(Error::Full);
-        }
-        let mut rec = vec![0u8; sectors as usize * SECTOR];
-        rec[0..4].copy_from_slice(RECORD_MAGIC);
-        rec[4..12].copy_from_slice(&self.epoch.to_le_bytes());
-        rec[12..20].copy_from_slice(&self.next_seq.to_le_bytes());
-        rec[20] = KIND_VERSION;
-        rec[24..28].copy_from_slice(&(p.len() as u32).to_le_bytes());
-        let c = checksum(&[&rec[0..32], &p]);
-        rec[32..48].copy_from_slice(&c);
-        rec[HEADER..HEADER + p.len()].copy_from_slice(&p);
-        self.dev.write(self.next_sector, &rec)?;
-
+        let sector = self.append(KIND_VERSION, &p)?;
         let meta = VersionMeta {
             version,
             ty: change.ty,
@@ -395,17 +407,56 @@ impl<D: BlockDevice> Vault<D> {
             deleted: change.deleted,
             content_len: change.content.len() as u32,
             snippet: snippet(&change.content),
-            sector: self.next_sector,
+            sector,
             content_at,
         };
         self.objects.entry(id).or_default().push(meta);
-        self.next_sector += sectors;
-        self.next_seq += 1;
         Ok((id, version))
     }
 
+    /// Writes one record at the end of the log; returns its first sector.
+    fn append(&mut self, kind: u8, p: &[u8]) -> Result<u64, Error> {
+        let sectors = (HEADER + p.len()).div_ceil(SECTOR) as u64;
+        if self.next_sector + sectors > self.dev.sectors() {
+            return Err(Error::Full);
+        }
+        let mut rec = vec![0u8; sectors as usize * SECTOR];
+        rec[0..4].copy_from_slice(RECORD_MAGIC);
+        rec[4..12].copy_from_slice(&self.epoch.to_le_bytes());
+        rec[12..20].copy_from_slice(&self.next_seq.to_le_bytes());
+        rec[20] = kind;
+        rec[24..28].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        rec[28..32].copy_from_slice(&self.chain.to_le_bytes());
+        let c = checksum(&[&rec[0..32], p]);
+        rec[32..48].copy_from_slice(&c);
+        rec[HEADER..HEADER + p.len()].copy_from_slice(p);
+        self.dev.write(self.next_sector, &rec)?;
+        let at = self.next_sector;
+        self.chain = u32::from_le_bytes(c[0..4].try_into().unwrap());
+        self.next_sector += sectors;
+        self.next_seq += 1;
+        Ok(at)
+    }
+
+    /// A point to roll back to if a multi-object change fails half-way.
+    pub fn mark(&self) -> Mark {
+        Mark { sector: self.next_sector, seq: self.next_seq, chain: self.chain }
+    }
+
+    /// Forgets every version written since `mark` (none of them was
+    /// committed, so the disk needs no cleanup: the next write overwrites them).
+    pub fn rollback(&mut self, mark: Mark) {
+        for versions in self.objects.values_mut() {
+            versions.retain(|m| m.sector < mark.sector);
+        }
+        self.objects.retain(|_, v| !v.is_empty());
+        (self.next_sector, self.next_seq, self.chain) = (mark.sector, mark.seq, mark.chain);
+    }
+
     /// Makes everything written so far durable.
+    /// Makes everything written so far durable, as one atomic unit.
     pub fn commit(&mut self) -> Result<(), Error> {
+        self.append(KIND_COMMIT, &[])?;
         self.dev.flush()
     }
 
@@ -492,6 +543,15 @@ impl<D: BlockDevice> Vault<D> {
     /// are left alone and reported as conflicts. The undo is itself a cause,
     /// so it can be undone too.
     pub fn revert(&mut self, cause: &str, actor: &str, new_cause: &str, time: u64) -> Result<RevertReport, Error> {
+        let mark = self.mark();
+        let out = self.revert_inner(cause, actor, new_cause, time);
+        if out.is_err() {
+            self.rollback(mark);
+        }
+        out
+    }
+
+    fn revert_inner(&mut self, cause: &str, actor: &str, new_cause: &str, time: u64) -> Result<RevertReport, Error> {
         let mut report = RevertReport::default();
         let ids: Vec<u64> = self.objects.iter().filter(|(_, v)| v.iter().any(|m| m.cause == cause)).map(|(id, _)| *id).collect();
         for id in ids {
@@ -531,7 +591,7 @@ impl<D: BlockDevice> Vault<D> {
             self.put(change)?;
             report.reverted += 1;
         }
-        self.commit()?;
+        // The caller commits (so a revert and its journal record are one unit).
         Ok(report)
     }
 

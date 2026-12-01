@@ -83,16 +83,19 @@ Vault tests also cover the edges:
 - **The timeline is 6 entries wide** and shows summaries only. Scrubbing
   without a diff preview means choosing blind. That is the first thing a person
   would ask for.
-- **Atomicity in QEMU is weaker than in the simulator.** The conductor's store
-  pipelines one PUT per object to vaultd, which group-commits them. A crash in
-  the middle of a changeset could apply part of it. It belongs in vaultd as a
-  single changeset request (planned with the broker server).
+- **Atomicity in QEMU was weaker than in the simulator.** That is fixed in
+  M1.3 and the claim now holds:
+  - change sets are one vaultd request;
+  - the Vault log has commit records;
+  - a commit survives a power cut whole or not at all (tested);
+  - the journal entry is written in the same commit as the change;
+  - the timeline and undo survive a reboot (checked in QEMU).
 
 **Verdict: keep.** Make the timeline the default way to inspect Claude's work.
 Add a diff preview before any claim that it raises delegation.
 
 **Follow-ups.**
-1. A changeset request in vaultd, for true atomicity.
+1. ~~A changeset request in vaultd, for true atomicity.~~ Done in M1.3.
 2. A diff preview per entry.
 3. The human study above.
 4. External effects shown as "irreversible" in the timeline.

@@ -16,6 +16,7 @@ pub mod reflex;
 pub mod tools;
 pub mod vaultstore;
 pub mod view;
+pub mod wire;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -103,15 +104,30 @@ pub fn materialize(op: &Op, current: Option<(&str, &Props, &[u8])>) -> Put {
     }
 }
 
-/// Where objects live. Implementations must apply a changeset atomically
-/// under one cause, and refuse it if any object moved past its expected
-/// version (someone else changed it since it was read).
+/// Where objects live. Implementations must apply a changeset atomically,
+/// *together with its journal record*, and refuse it if any object moved
+/// past its expected version (someone else changed it since it was read).
+/// `vaultstore` implements this over `vault::Vault`; vaultd runs that same
+/// code, and the broker reaches it over IPC.
 pub trait Store {
     fn rows(&mut self, ty: Option<&str>) -> Result<Vec<Row>, String>;
     fn content(&mut self, id: u64) -> Result<Vec<u8>, String>;
-    fn apply(&mut self, cs: &Changeset, actor: &str, cause: &str, time: u64) -> Result<usize, String>;
-    /// Reverts everything `cause` did; returns (reverted, conflicts).
-    fn revert(&mut self, cause: &str, actor: &str, new_cause: &str, time: u64) -> Result<(u32, u32), String>;
+    /// Applies `cs` under `effect.cause` (actor `effect.agent`) and records `effect`.
+    fn apply(&mut self, cs: &Changeset, effect: &Entry) -> Result<usize, String>;
+    /// Reverts `target.cause`, records `effect`, marks `target` undone by it.
+    /// Returns (reverted, conflicts).
+    fn revert(&mut self, target: &Entry, effect: &Entry) -> Result<(u32, u32), String>;
+    /// Records an effect made elsewhere (an import).
+    fn record(&mut self, effect: &Entry) -> Result<(), String>;
+    /// The journal, oldest first.
+    fn journal(&mut self) -> Result<Vec<Entry>, String>;
+}
+
+/// True for objects whose content came from outside the person's own things
+/// (the web, mail, connectors). The person's own media count as their own:
+/// a choice, written down in docs/m1.md.
+pub fn is_external(r: &Row) -> bool {
+    r.prop("source").is_some_and(|s| !s.starts_with("media:"))
 }
 
 pub fn plural(ty: &str, n: usize) -> String {
@@ -170,6 +186,9 @@ pub struct Shell {
     pub delegation: Delegation,
     /// The canvas, newest first: the current state of the work.
     pub canvas: Vec<View>,
+    /// External content reached the model this turn (see [`is_external`]):
+    /// changes proposed now need the person's approval.
+    pub tainted: bool,
     pending: Option<Pending>,
     seq: u32,
 }
@@ -182,9 +201,28 @@ impl Shell {
             reflex: reflex::Reflex::default(),
             delegation: Delegation::workstream(workstream),
             canvas: Vec::new(),
+            tainted: false,
             pending: None,
             seq: 0,
         }
+    }
+
+    /// Picks up the journal kept in the Vault (after a reboot).
+    pub fn load(&mut self, store: &mut dyn Store) -> Result<usize, String> {
+        self.journal.entries = store.journal()?;
+        let prefix = format!("{}/", self.workstream);
+        for e in &self.journal.entries {
+            if let Some(rest) = e.cause.strip_prefix(&prefix) {
+                let n: u32 = rest.trim_start_matches(|c: char| c.is_ascii_alphabetic()).parse().unwrap_or(0);
+                self.seq = self.seq.max(n);
+            }
+        }
+        Ok(self.journal.entries.len())
+    }
+
+    /// A new request from the person: taint from the last turn ends here.
+    pub fn begin_turn(&mut self) {
+        self.tainted = false;
     }
 
     fn next_cause(&mut self, kind: &str) -> String {
@@ -192,23 +230,30 @@ impl Shell {
         format!("{}/{kind}{}", self.workstream, self.seq)
     }
 
+    fn entry(&self, cause: String, agent: &str, summary: String, objects: usize, decision: &str, time: u64) -> Entry {
+        Entry {
+            cause,
+            intent: self.delegation.intent.clone(),
+            agent: agent.into(),
+            summary,
+            class: Class::Local,
+            objects,
+            decision: decision.into(),
+            time,
+            undone_by: None,
+        }
+    }
+
     pub fn pending(&self) -> Option<(&str, &str)> {
         self.pending.as_ref().map(|p| (p.cs.summary.as_str(), p.reason.as_str()))
     }
 
     /// Records an effect made elsewhere (e.g. an import) so it can be undone.
-    pub fn record(&mut self, cause: &str, agent: &str, summary: &str, objects: usize, time: u64) {
-        self.journal.push(Entry {
-            cause: cause.into(),
-            intent: self.delegation.intent.clone(),
-            agent: agent.into(),
-            summary: summary.into(),
-            class: Class::Local,
-            objects,
-            decision: String::from("by the person"),
-            time,
-            undone_by: None,
-        });
+    pub fn record(&mut self, store: &mut dyn Store, cause: &str, agent: &str, summary: &str, objects: usize, time: u64) -> Result<(), String> {
+        let e = self.entry(cause.into(), agent, summary.into(), objects, "by the person", time);
+        store.record(&e)?;
+        self.journal.push(e);
+        Ok(())
     }
 
     /// Runs one program for `agent`. Reads go to the canvas; writes are
@@ -224,6 +269,9 @@ impl Shell {
         };
         let selected = query::select(&program.query, &rows);
         if program.write.is_none() {
+            if agent != "person" && selected.iter().any(|r| is_external(r)) {
+                self.tainted = true;
+            }
             let mut content = |id: u64| store.content(id).map(|c| String::from_utf8_lossy(&c).into_owned()).unwrap_or_default();
             let v = view::build(&program, src, &selected, title, &mut content);
             self.canvas.retain(|old| old.program != v.program);
@@ -232,6 +280,7 @@ impl Shell {
         }
         let cs = change::plan(&program, src, &selected).unwrap();
         let types: Vec<&str> = cs.types(&rows);
+        let tainted = tainted || self.tainted;
         let decision = if agent == "person" { Decision::Auto } else { broker::mediate(&cs, &types, &self.delegation, tainted, time) };
         match decision {
             Decision::Deny(why) => Outcome::Denied(why),
@@ -246,19 +295,10 @@ impl Shell {
 
     fn apply(&mut self, store: &mut dyn Store, cs: Changeset, agent: &str, decision: &str, time: u64) -> Outcome {
         let cause = self.next_cause("c");
-        match store.apply(&cs, agent, &cause, time) {
+        let effect = self.entry(cause.clone(), agent, cs.summary.clone(), cs.objects(), decision, time);
+        match store.apply(&cs, &effect) {
             Ok(n) => {
-                self.journal.push(Entry {
-                    cause: cause.clone(),
-                    intent: self.delegation.intent.clone(),
-                    agent: agent.into(),
-                    summary: cs.summary.clone(),
-                    class: Class::Local,
-                    objects: n,
-                    decision: decision.into(),
-                    time,
-                    undone_by: None,
-                });
+                self.journal.push(effect);
                 self.refresh(store);
                 Outcome::Applied { cause, summary: cs.summary, objects: n }
             }
@@ -286,21 +326,13 @@ impl Shell {
         };
         let Some(target) = target.cloned() else { return Outcome::Error(String::from("there is nothing to undo")) };
         let new_cause = self.next_cause("undo");
-        match store.revert(&target.cause, "person", &new_cause, time) {
+        let mut effect = self.entry(new_cause.clone(), "person", format!("undo: {}", target.summary), target.objects, "by the person", time);
+        effect.intent = target.intent.clone();
+        match store.revert(&target, &effect) {
             Ok((reverted, conflicts)) => {
                 self.journal.mark_undone(&target.cause, &new_cause);
-                let summary = format!("undo: {}", target.summary);
-                self.journal.push(Entry {
-                    cause: new_cause.clone(),
-                    intent: target.intent.clone(),
-                    agent: String::from("person"),
-                    summary: summary.clone(),
-                    class: Class::Local,
-                    objects: reverted as usize,
-                    decision: String::from("by the person"),
-                    time,
-                    undone_by: None,
-                });
+                effect.objects = reverted as usize;
+                self.journal.push(effect);
                 self.refresh(store);
                 Outcome::Undone { cause: target.cause, summary: target.summary, reverted, conflicts }
             }
@@ -325,7 +357,7 @@ impl Shell {
 }
 
 /// Types the shell keeps for itself (the conversation); `*` skips them.
-pub const SYSTEM_TYPES: [&str; 1] = ["message"];
+pub const SYSTEM_TYPES: [&str; 2] = ["message", broker::JOURNAL_TYPE];
 
 /// One line describing an outcome, identical wherever the shell runs: the
 /// QEMU harness compares the conductor's lines with the simulator's.

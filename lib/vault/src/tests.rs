@@ -13,11 +13,13 @@ use std::vec::Vec;
 struct MemDisk {
     durable: Vec<u8>,
     pending: Vec<(u64, Vec<u8>)>,
+    /// When set, flush does nothing: the power cut happens during it.
+    hold: bool,
 }
 
 impl MemDisk {
     fn new(sectors: usize) -> Self {
-        MemDisk { durable: vec![0; sectors * SECTOR], pending: Vec::new() }
+        MemDisk { durable: vec![0; sectors * SECTOR], pending: Vec::new(), hold: false }
     }
 
     /// Power cut: keep the first `keep` unflushed writes, tear the next one
@@ -63,6 +65,9 @@ impl BlockDevice for MemDisk {
         Ok(())
     }
     fn flush(&mut self) -> Result<(), Error> {
+        if self.hold {
+            return Ok(());
+        }
         for (sector, data) in core::mem::take(&mut self.pending) {
             let at = sector as usize * SECTOR;
             self.durable[at..at + data.len()].copy_from_slice(&data);
@@ -207,7 +212,7 @@ fn power_cut_injection() {
         let n_committed = committed.iter().filter(|(_, m)| m.cause == "committed").count();
         let n_after = committed.iter().filter(|(_, m)| m.cause == "uncommitted").count();
         assert_eq!(n_committed, 20, "trial {trial}: committed data lost");
-        assert!(n_after <= keep + 1, "trial {trial}: more records than were written");
+        assert_eq!(n_after, 0, "trial {trial}: an uncommitted record survived (keep {keep} of {batch})");
         // Everything recovered is intact and readable.
         let mut v2 = v2;
         let ids: Vec<u64> = v2.query(&Query::default()).iter().map(|(id, _)| *id).collect();
@@ -234,4 +239,78 @@ fn reformat_hides_old_log() {
     let v = Vault::format(disk, 6, 2).unwrap();
     let v = Vault::open(v.into_device(), 7).unwrap();
     assert_eq!(v.stats().versions, 0);
+}
+
+#[test]
+fn a_commit_survives_whole_or_not_at_all() {
+    let base = {
+        let mut v = Vault::format(MemDisk::new(8192), 5, 1).unwrap();
+        v.put(receipt(1, "before")).unwrap();
+        v.commit().unwrap();
+        v.into_device()
+    };
+    for batch in 1..6usize {
+        // The batch's records plus its commit record are the pending writes.
+        for keep in 0..=batch + 1 {
+            for torn in [0usize, 7, 300, 4096] {
+                let mut d = base.clone();
+                d.hold = true; // the power cut happens during the flush
+                let mut v = Vault::open(d, 1).unwrap();
+                for n in 0..batch {
+                    v.put(receipt(10 + n as u32, "changeset")).unwrap();
+                }
+                v.commit().unwrap();
+                let mut disk = v.into_device().crash(keep, torn);
+                disk.hold = false;
+                let v2 = Vault::open(disk, 2).unwrap();
+                let n = v2.changes_by("changeset").len();
+                assert!(n == 0 || n == batch, "batch {batch}, keep {keep}, torn {torn}: {n} of {batch} survived");
+                // The commit record is header-only: it counts once its 48 bytes are on disk.
+                let committed = keep > batch || (keep == batch && torn >= 48);
+                assert_eq!(n == batch, committed, "batch {batch}, keep {keep}, torn {torn}: the commit record decides");
+                assert_eq!(v2.changes_by("before").len(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn stale_records_after_a_crash_never_come_back() {
+    let mut v = Vault::format(MemDisk::new(8192), 9, 1).unwrap();
+    v.put(receipt(1, "kept")).unwrap();
+    v.commit().unwrap();
+    // An uncommitted tail of equal-sized records, then a crash that keeps it.
+    for n in 0..4 {
+        v.put(receipt(100 + n, "stale")).unwrap();
+    }
+    let disk = v.into_device().crash(4, 0);
+    let mut v = Vault::open(disk, 2).unwrap();
+    assert_eq!(v.changes_by("stale").len(), 0);
+    // New records of the same size land on top of the old tail.
+    v.put(receipt(200, "fresh")).unwrap();
+    v.commit().unwrap();
+    let v = Vault::open(v.into_device(), 3).unwrap();
+    assert_eq!(v.changes_by("stale").len(), 0, "a stale record was replayed");
+    assert_eq!(v.changes_by("fresh").len(), 1);
+}
+
+#[test]
+fn rollback_forgets_a_half_written_change() {
+    let mut v = Vault::format(MemDisk::new(8192), 4, 1).unwrap();
+    let a = v.put(receipt(1, "base")).unwrap().0;
+    v.commit().unwrap();
+    let mark = v.mark();
+    let mut edit = receipt(1, "half");
+    edit.id = Some(a);
+    edit.props[0].1 = "changed".into();
+    v.put(edit).unwrap();
+    v.put(receipt(2, "half")).unwrap();
+    v.rollback(mark);
+    assert_eq!(v.latest(a).unwrap().cause, "base");
+    assert_eq!(v.changes_by("half").len(), 0);
+    v.put(receipt(3, "after")).unwrap();
+    v.commit().unwrap();
+    let v = Vault::open(v.into_device(), 2).unwrap();
+    assert_eq!(v.changes_by("half").len(), 0);
+    assert_eq!(v.changes_by("after").len(), 1);
 }

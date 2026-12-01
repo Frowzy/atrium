@@ -18,12 +18,13 @@ const BUFFERS: usize = 64;
 fn main(mut boot: Bootstrap) {
     let dev = boot.take("device").expect("no device capability");
     let events = boot.take("events").expect("no events channel");
-    if let Err(e) = run(dev, events) {
+    let chord = boot.take("chord");
+    if let Err(e) = run(dev, events, chord) {
         println!("inputd: device setup failed: {e:?}");
     }
 }
 
-fn run(dev: Handle, events: Handle) -> rt::Result<()> {
+fn run(dev: Handle, events: Handle, chord: Option<Handle>) -> rt::Result<()> {
     let device = Device::open(dev)?;
     device.negotiate(0)?;
     let irq = rt::pci::irq(dev, 0)?;
@@ -40,6 +41,9 @@ fn run(dev: Handle, events: Handle) -> rt::Result<()> {
 
     let mut shift = false;
     let mut caps = false;
+    let (mut ctrl, mut alt) = (false, false);
+    // Set while the Enter of a consent chord is down, so its release is swallowed too.
+    let mut chord_enter = false;
     let mut heads = alloc::vec![usize::MAX; queue.size as usize];
     // Descriptor ids were handed out in order: id -> buffer slot.
     for (slot, h) in heads.iter_mut().enumerate().take(slots) {
@@ -59,16 +63,29 @@ fn run(dev: Handle, events: Handle) -> rt::Result<()> {
             if kind == EV_KEY {
                 match code {
                     input::KEY_LEFTSHIFT | input::KEY_RIGHTSHIFT => shift = value != 0,
+                    input::KEY_LEFTCTRL | 97 => ctrl = value != 0,
+                    56 | 100 => alt = value != 0,
                     58 if value == 1 => caps = !caps,
                     _ => {}
                 }
-                let msg = Writer::new(input::KEY).u32(input::CODE, code as u32).u32(input::PRESSED, value).finish();
-                let _ = rt::send(events, &msg, &[]);
-                if value != 0 {
-                    if let Some(c) = keymap(code, shift, caps) {
-                        let mut b = [0u8; 4];
-                        let msg = Writer::new(input::TEXT).str(input::CHAR, c.encode_utf8(&mut b)).finish();
-                        let _ = rt::send(events, &msg, &[]);
+                // The consent chord, Ctrl+Alt+Enter, goes to the broker only.
+                if code == input::KEY_ENTER && ((ctrl && alt && value != 0) || chord_enter) {
+                    if value == 1 {
+                        if let Some(c) = chord {
+                            let _ = rt::send(c, &Writer::new(input::CHORD).finish(), &[]);
+                            println!("inputd: consent chord → broker");
+                        }
+                    }
+                    chord_enter = value != 0;
+                } else {
+                    let msg = Writer::new(input::KEY).u32(input::CODE, code as u32).u32(input::PRESSED, value).finish();
+                    let _ = rt::send(events, &msg, &[]);
+                    if value != 0 && !ctrl && !alt {
+                        if let Some(c) = keymap(code, shift, caps) {
+                            let mut b = [0u8; 4];
+                            let msg = Writer::new(input::TEXT).str(input::CHAR, c.encode_utf8(&mut b)).finish();
+                            let _ = rt::send(events, &msg, &[]);
+                        }
                     }
                 }
             }

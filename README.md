@@ -28,7 +28,8 @@ anything outside this workspace. The only external code in the image is Rust's
 | `lib/vault`, `servers/vaultd` | Vault v1: log-structured, versioned objects with provenance, conflict-aware revert by cause, on virtio-blk |
 | `lib/fat`, `lib/media`, `servers/mediad` | Read-only FAT12/16/32; what an imported file *is* (v1/v2 heuristics, model enrichment); import from a second disk |
 | `lib/shell` | The shell core, sans-IO: the Vault query language, views, changesets, broker policy and journal, Reflex, Claude's two tools |
-| `servers/conductor` | The Claude runtime: Prompt, warm TLS link, streaming Messages API with the tool loop, the shell core over vaultd |
+| `servers/warden` | The broker: the only holder of the Vault channel. Runs the shell core, the delegation policy, taint and the effects journal; draws the Seal and canvas; receives the consent chord |
+| `servers/conductor` | The Claude runtime: Prompt, warm TLS link, streaming Messages API with the tool loop. No Vault capability: it asks the broker |
 | `xtask/` | Dev tool (never ships): build the ESP, boot QEMU, scripted QMP typing, screenshots, mock API, corpus, **host simulator and benchmark** |
 | `bench/` | 40 benchmark tasks and the generated results (see bench/README.md) |
 | `docs/` | M1 plan, red-team, design alternatives, spikes |
@@ -91,7 +92,7 @@ DHCP, DNS, JSON/HTTP/SSE).
 | 1. Vault v1 | Objects with versions and provenance; 200 power-cut trials; the conversation survives reboot |
 | 2. Import | 500 files from a FAT stick in ~270 ms under one undoable cause |
 | 2.5 Measurement | Messy corpus with ground truth; 40 tasks; modelled folder-and-apps baseline; host simulator; QEMU harness with **39/39 results identical** to the simulator |
-| 3. (started) | Query language for reads, changesets for writes, broker policy and journal, tool loop in the conductor. The broker as its own server is next |
+| 3. Broker | Changes are atomic and journaled in the same commit; the warden server holds the Vault; taint; Ctrl+Alt+Enter consent chord that bypasses the conductor; journal and undo survive reboot; v2 import in mediad. QEMU harness **39/39 identical** to the simulator |
 
 Headline (bench/results.md, oracle programs, KLM times):
 - Atrium takes ~1 step and ~16 s per task against ~28 steps and ~40 s.

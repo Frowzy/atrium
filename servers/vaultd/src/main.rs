@@ -97,6 +97,10 @@ fn err(req: u32, e: impl core::fmt::Debug) -> Vec<u8> {
     Writer::new(msg::ERROR).u32(msg::REQ, req).str(msg::ERROR_TEXT, &alloc::format!("{e:?}")).finish()
 }
 
+fn err_text(req: u32, e: &str) -> Vec<u8> {
+    Writer::new(msg::ERROR).u32(msg::REQ, req).str(msg::ERROR_TEXT, e).finish()
+}
+
 fn props(r: &Reader) -> Vec<(String, String)> {
     msg::Object::read(r).props
 }
@@ -174,6 +178,43 @@ fn handle(v: &mut Vault<Disk>, data: &[u8]) -> (Vec<u8>, bool) {
                 true,
             ),
             Err(e) => (err(req, e), false),
+        },
+        // The broker's requests run the same Store code as the host simulator.
+        msg::APPLY => {
+            let (Some(cs), Some(e)) = (r.get(msg::CHANGESET).and_then(shell::wire::read_changeset), r.get(msg::ENTRY).and_then(shell::wire::read_entry))
+            else {
+                return (err(req, "malformed changeset"), false);
+            };
+            match shell::Store::apply(v, &cs, &e) {
+                Ok(n) => (Writer::new(msg::OK).u32(msg::REQ, req).u32(msg::COUNT, n as u32).finish(), false),
+                Err(e) => (err_text(req, &e), false),
+            }
+        }
+        msg::UNDO => {
+            let (Some(t), Some(e)) = (r.get(msg::TARGET).and_then(shell::wire::read_entry), r.get(msg::ENTRY).and_then(shell::wire::read_entry)) else {
+                return (err(req, "malformed undo"), false);
+            };
+            match shell::Store::revert(v, &t, &e) {
+                Ok((n, c)) => (Writer::new(msg::OK).u32(msg::REQ, req).u32(msg::COUNT, n).u32(msg::CONFLICTS, c).finish(), false),
+                Err(e) => (err_text(req, &e), false),
+            }
+        }
+        msg::RECORD => match r.get(msg::ENTRY).and_then(shell::wire::read_entry) {
+            Some(e) => match shell::Store::record(v, &e) {
+                Ok(()) => (Writer::new(msg::OK).u32(msg::REQ, req).finish(), false),
+                Err(e) => (err_text(req, &e), false),
+            },
+            None => (err(req, "malformed entry"), false),
+        },
+        msg::JOURNAL => match shell::Store::journal(v) {
+            Ok(entries) => {
+                let mut w = Writer::new(msg::RESULTS).u32(msg::REQ, req);
+                for e in &entries {
+                    w = w.bytes(msg::ITEM, &shell::wire::entry(e));
+                }
+                (w.finish(), false)
+            }
+            Err(e) => (err_text(req, &e), false),
         },
         msg::STATS => {
             let s = v.stats();

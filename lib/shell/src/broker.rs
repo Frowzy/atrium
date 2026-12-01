@@ -82,7 +82,7 @@ pub fn mediate(cs: &Changeset, types: &[&str], d: &Delegation, tainted: bool, no
     Decision::Auto
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub cause: String,
     pub intent: String,
@@ -95,6 +95,67 @@ pub struct Entry {
     pub time: u64,
     /// Set when a later undo reversed this entry.
     pub undone_by: Option<String>,
+}
+
+impl Class {
+    pub fn name(self) -> &'static str {
+        match self {
+            Class::Read => "read",
+            Class::Local => "local",
+            Class::External => "external",
+            Class::Financial => "financial",
+        }
+    }
+    pub fn parse(s: &str) -> Class {
+        match s {
+            "read" => Class::Read,
+            "external" => Class::External,
+            "financial" => Class::Financial,
+            _ => Class::Local,
+        }
+    }
+}
+
+/// Journal entries are kept in the Vault as `effect` objects (written under
+/// the Vault cause [`JOURNAL_CAUSE`], so undoing an effect never removes its
+/// own record), in the same commit as the change they describe.
+pub const JOURNAL_TYPE: &str = "effect";
+pub const JOURNAL_CAUSE: &str = "journal";
+
+impl Entry {
+    pub fn to_props(&self, seq: u32) -> Vec<(String, String)> {
+        let mut p = alloc::vec![
+            (String::from("cause"), self.cause.clone()),
+            (String::from("intent"), self.intent.clone()),
+            (String::from("agent"), self.agent.clone()),
+            (String::from("summary"), self.summary.clone()),
+            (String::from("title"), self.summary.clone()),
+            (String::from("class"), String::from(self.class.name())),
+            (String::from("objects"), format!("{}", self.objects)),
+            (String::from("decision"), self.decision.clone()),
+            (String::from("time"), format!("{}", self.time)),
+            (String::from("seq"), format!("{seq:08}")),
+        ];
+        if let Some(by) = &self.undone_by {
+            p.push((String::from("undone_by"), by.clone()));
+        }
+        p
+    }
+
+    pub fn from_props(props: &[(String, String)]) -> Entry {
+        let get = |k: &str| props.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.clone()).unwrap_or_default();
+        Entry {
+            cause: get("cause"),
+            intent: get("intent"),
+            agent: get("agent"),
+            summary: get("summary"),
+            class: Class::parse(&get("class")),
+            objects: get("objects").parse().unwrap_or(0),
+            decision: get("decision"),
+            time: get("time").parse().unwrap_or(0),
+            undone_by: props.iter().find(|(k, _)| k == "undone_by").map(|(_, v)| v.clone()),
+        }
+    }
 }
 
 #[derive(Default, Debug)]

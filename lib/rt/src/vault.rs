@@ -176,6 +176,30 @@ impl VaultClient {
         Ok((r.u32(msg::COUNT).unwrap_or(0), r.u32(msg::CONFLICTS).unwrap_or(0)))
     }
 
+    /// Applies an encoded changeset with its journal record (shell::wire).
+    pub fn apply(&mut self, changeset: &[u8], entry: &[u8]) -> Result<u32, String> {
+        let data = self.call(msg::APPLY, |w| w.bytes(msg::CHANGESET, changeset).bytes(msg::ENTRY, entry))?;
+        Ok(Reader::new(&data).unwrap().u32(msg::COUNT).unwrap_or(0))
+    }
+
+    /// Undoes `target`'s cause and records `entry` (shell::wire encodings).
+    pub fn undo(&mut self, target: &[u8], entry: &[u8]) -> Result<(u32, u32), String> {
+        let data = self.call(msg::UNDO, |w| w.bytes(msg::TARGET, target).bytes(msg::ENTRY, entry))?;
+        let r = Reader::new(&data).unwrap();
+        Ok((r.u32(msg::COUNT).unwrap_or(0), r.u32(msg::CONFLICTS).unwrap_or(0)))
+    }
+
+    pub fn record(&mut self, entry: &[u8]) -> Result<(), String> {
+        self.call(msg::RECORD, |w| w.bytes(msg::ENTRY, entry)).map(|_| ())
+    }
+
+    /// The journal entries, oldest first (shell::wire encodings).
+    pub fn journal(&mut self) -> Result<Vec<Vec<u8>>, String> {
+        let data = self.call(msg::JOURNAL, |w| w)?;
+        let r = Reader::new(&data).unwrap();
+        Ok(r.fields().filter(|(t, _)| *t == msg::ITEM).map(|(_, v)| v.to_vec()).collect())
+    }
+
     /// (objects, versions, used bytes, capacity bytes)
     pub fn stats(&mut self) -> Result<(u64, u64, u64, u64), String> {
         let data = self.call(msg::STATS, |w| w)?;

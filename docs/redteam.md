@@ -247,8 +247,10 @@ so they are upper bounds for Atrium.
   - Wrong-object rate on writes: unmeasured until the real model runs.
 - **Surfaces instead of apps.** Not tested yet (lenses come in M1.4).
 - **The Seal.** Policy holds in tests: deletes and tainted changes ask, and
-  changes outside the delegation are refused. No injection suite yet, and no
-  habituation data.
+  changes outside the delegation are refused. Since M1.3, only the broker can
+  draw the Seal, and only the consent chord, which the conductor never sees,
+  approves; a typed "approve" is refused (checked in QEMU). There is no
+  injection suite with a real model yet, and no habituation data.
 - **Undo by cause.** 6/6 change tasks undo exactly. The revert conflict rate in
   normal use isn't measured. Delegation with and without the timeline needs a
   user study.

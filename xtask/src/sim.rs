@@ -155,20 +155,16 @@ pub fn import(root: &Path, how: Import, truth: &HashMap<String, Truth>) -> Resul
         (calls, tokens_in) = crate::enrich::run(&files, &mut items)?;
     }
     if how == Import::V2 {
-        // Byte-identical files: the earliest-modified copy is the original.
-        let mut first: HashMap<String, (String, String)> = HashMap::new();
+        // Same duplicate rule as mediad (lib/media::Dedupe).
+        let mut d = media::Dedupe::default();
         for (_, props, _) in items.iter() {
-            let (Some(d), Some(p)) = (media::prop(props, "digest"), media::prop(props, "path")) else { continue };
-            let key = (media::prop(props, "modified").unwrap_or("").to_string(), p.to_string());
-            let e = first.entry(d.to_string()).or_insert_with(|| key.clone());
-            if key < *e {
-                *e = key;
+            if let (Some(g), Some(p)) = (media::prop(props, "digest"), media::prop(props, "path")) {
+                d.see(g, media::prop(props, "modified").unwrap_or(""), p);
             }
         }
         for (_, props, _) in items.iter_mut() {
-            let (Some(d), Some(p)) = (media::prop(props, "digest").map(String::from), media::prop(props, "path").map(String::from)) else { continue };
-            if let Some((_, orig)) = first.get(&d).filter(|(_, orig)| *orig != p) {
-                let orig = orig.clone();
+            let (Some(g), Some(p)) = (media::prop(props, "digest").map(String::from), media::prop(props, "path").map(String::from)) else { continue };
+            if let Some(orig) = d.original_of(&g, &p).map(String::from) {
                 media::set_prop(props, "duplicate_of", &orig);
             }
         }
@@ -231,7 +227,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     }
     let mut v = imp.vault;
     let mut sh = Shell::new("Sim");
-    sh.record(IMPORT_CAUSE, "person", &format!("import {} files", imp.files), imp.files, 0);
+    sh.record(&mut v, IMPORT_CAUSE, "person", &format!("import {} files", imp.files), imp.files, 0)?;
     if programs.is_empty() {
         println!("schema:\n{}", shell::tools::schema(&v.rows(None)?));
     }

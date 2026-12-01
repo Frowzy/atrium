@@ -53,6 +53,8 @@ fn clock() -> String {
 fn main(mut boot: Bootstrap) {
     let fb_handle = boot.take("fb").expect("no framebuffer capability");
     let ui_channel = boot.take("ui").expect("no ui channel");
+    // The broker's channel: only it may draw the Seal and the canvas.
+    let seal_channel = boot.take("seal");
     let (width, height, stride) = (cfg_num(&boot, "width"), cfg_num(&boot, "height"), cfg_num(&boot, "stride"));
     let swap_rb = boot.config_str("format") == Some("rgbx");
     let (fb, _) = rt::mem_map(fb_handle).expect("cannot map framebuffer");
@@ -84,28 +86,31 @@ fn main(mut boot: Bootstrap) {
             dirty = false;
         }
         // Wake at least every 15 s so the clock stays current.
-        match rt::wait(&[ui_channel], Some(15_000_000)) {
+        let channels: Vec<rt::Handle> = core::iter::once(ui_channel).chain(seal_channel).collect();
+        match rt::wait(&channels, Some(15_000_000)) {
             Err(Error::TimedOut) => {
                 dirty = true;
                 continue;
             }
             Err(e) => {
-                println!("glass: ui channel failed: {e:?}");
+                println!("glass: wait failed: {e:?}");
                 return;
             }
             Ok(_) => {}
         }
         // Apply every queued update before drawing once.
-        loop {
-            match rt::try_recv(ui_channel) {
-                Ok((data, _)) => {
-                    apply(&mut model, &data);
-                    dirty = true;
-                }
-                Err(Error::ShouldWait) => break,
-                Err(e) => {
-                    println!("glass: conductor went away ({e:?})");
-                    return;
+        for (i, ch) in channels.iter().enumerate() {
+            loop {
+                match rt::try_recv(*ch) {
+                    Ok((data, _)) => {
+                        apply(&mut model, &data, i == 1);
+                        dirty = true;
+                    }
+                    Err(Error::ShouldWait) => break,
+                    Err(e) => {
+                        println!("glass: a client went away ({e:?})");
+                        return;
+                    }
                 }
             }
         }
@@ -120,8 +125,14 @@ fn speaker(code: u8) -> Speaker {
     }
 }
 
-fn apply(model: &mut Model, data: &[u8]) {
+/// Applies one update. `trusted` is the broker's channel: the Seal, its
+/// timeline and the canvas are accepted only from there, so nothing the
+/// conductor (or Claude through it) sends can fake a consent prompt.
+fn apply(model: &mut Model, data: &[u8], trusted: bool) {
     let Some(r) = Reader::new(data) else { return };
+    if matches!(r.kind, msg::SET_SEAL | msg::SET_TIMELINE | msg::SET_CARD) && !trusted {
+        return;
+    }
     match r.kind {
         msg::SET_PROMPT => {
             model.prompt = r.string(msg::TEXT);
@@ -197,6 +208,7 @@ fn apply(model: &mut Model, data: &[u8]) {
             model.cursor_mark = r.u32(msg::CURSOR).map(|c| c as usize);
         }
         msg::CLEAR_MESSAGES => model.messages.clear(),
+        msg::SET_STATUS => model.status = r.string(msg::TEXT),
         _ => {}
     }
 }

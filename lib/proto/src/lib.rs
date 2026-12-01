@@ -120,6 +120,8 @@ pub mod ui {
     pub const SET_TIMELINE: u8 = 0x17;
     /// Removes every message (the conversation is a short control channel).
     pub const CLEAR_MESSAGES: u8 = 0x18;
+    /// TEXT: link and network status, shown in the top bar.
+    pub const SET_STATUS: u8 = 0x19;
 
     pub const TEXT: u8 = 1;
     pub const CURSOR: u8 = 2;
@@ -147,6 +149,9 @@ pub mod input {
     pub const KEY: u8 = 0x20;
     /// A printable character from the active layout: TEXT.
     pub const TEXT: u8 = 0x21;
+    /// The consent chord (Ctrl+Alt+Enter). Sent only to the broker, never to
+    /// the conductor: words typed into the Prompt can't approve anything.
+    pub const CHORD: u8 = 0x22;
 
     pub const CODE: u8 = 1;
     pub const PRESSED: u8 = 2;
@@ -215,6 +220,55 @@ pub mod media {
 }
 
 /// Clients ↔ vaultd: the object store.
+/// Conductor ↔ warden (the broker). Every request carries REQ; events from
+/// the warden carry REQ 0.
+pub mod warden {
+    /// Run a program for AGENT ("reflex"): PROGRAM, [TITLE], AGENT → RESULT.
+    pub const RUN: u8 = 0x80;
+    /// Run one of Claude's tool calls: NAME, INPUT (JSON) → RESULT.
+    pub const TOOL: u8 = 0x81;
+    /// The person said "undo" → RESULT.
+    pub const UNDO: u8 = 0x82;
+    /// The person declined the pending change → RESULT.
+    pub const REJECT: u8 = 0x83;
+    /// A new request from the person begins (taint resets) → OK.
+    pub const TURN: u8 = 0x84;
+    /// An effect made elsewhere: CAUSE, SUMMARY, COUNT → OK.
+    pub const RECORD: u8 = 0x85;
+    /// The Vault's schema for Claude's system prompt → RESULT (TEXT).
+    pub const SCHEMA: u8 = 0x86;
+    /// Save one conversation message: WORKSTREAM, ROLE, SEQ, TITLE, CONTENT, ACTOR, CAUSE → OK.
+    pub const SAVE: u8 = 0x87;
+    /// The saved conversation of WORKSTREAM, in order → ITEMS (CONTENT each).
+    pub const HISTORY: u8 = 0x88;
+
+    pub const RESULT: u8 = 0x90; // TEXT (for the model), LINE (benchmark), ERROR
+    pub const OK: u8 = 0x91;
+    pub const ITEMS: u8 = 0x92; // ITEM*
+    /// Event: the person approved the pending change with the chord: TEXT, LINE.
+    pub const APPROVED: u8 = 0x93;
+    pub const FAILED: u8 = 0x9F; // TEXT
+
+    pub const REQ: u8 = 1;
+    pub const PROGRAM: u8 = 2;
+    pub const TITLE: u8 = 3;
+    pub const AGENT: u8 = 4;
+    pub const NAME: u8 = 5;
+    pub const INPUT: u8 = 6;
+    pub const TEXT: u8 = 7;
+    pub const LINE: u8 = 8;
+    pub const ERROR: u8 = 9;
+    pub const CAUSE: u8 = 10;
+    pub const SUMMARY: u8 = 11;
+    pub const COUNT: u8 = 12;
+    pub const ROLE: u8 = 13;
+    pub const SEQ: u8 = 14;
+    pub const CONTENT: u8 = 15;
+    pub const ACTOR: u8 = 16;
+    pub const WORKSTREAM: u8 = 17;
+    pub const ITEM: u8 = 18;
+}
+
 pub mod vault {
     // Requests; every request carries REQ.
     pub const PUT: u8 = 0x50; // [ID], TYPE, KEY/VALUE*, CONTENT, ACTOR, CAUSE, [DELETED]
@@ -223,6 +277,14 @@ pub mod vault {
     pub const HISTORY: u8 = 0x53; // ID
     pub const REVERT: u8 = 0x54; // CAUSE, ACTOR, NEW_CAUSE
     pub const STATS: u8 = 0x55;
+    /// A changeset and its journal record, applied atomically: CHANGESET, ENTRY → COUNT.
+    pub const APPLY: u8 = 0x56;
+    /// Undo TARGET's cause, record ENTRY, mark TARGET undone, atomically → COUNT, CONFLICTS.
+    pub const UNDO: u8 = 0x57;
+    /// Record ENTRY (an effect made elsewhere, e.g. an import).
+    pub const RECORD: u8 = 0x58;
+    /// The journal, oldest first → RESULTS with ITEM = entry.
+    pub const JOURNAL: u8 = 0x59;
     // Replies; every reply carries REQ.
     pub const OK: u8 = 0x60; // ID, VERSION (put) | COUNT, CONFLICTS (revert) | stats fields
     pub const OBJECT: u8 = 0x61; // ID, VERSION, TYPE, KEY/VALUE*, CONTENT, ACTOR, CAUSE, TIME, DELETED
@@ -256,6 +318,10 @@ pub mod vault {
     pub const CAPACITY: u8 = 24;
     pub const OBJECTS: u8 = 25;
     pub const VERSIONS: u8 = 26;
+    /// shell::wire encodings.
+    pub const CHANGESET: u8 = 27;
+    pub const ENTRY: u8 = 28;
+    pub const TARGET: u8 = 29;
 
     use super::{Reader, Writer};
     use alloc::string::String;

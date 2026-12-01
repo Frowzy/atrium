@@ -3,6 +3,9 @@
 //!
 //!   inputd    ← virtio-input device       → "events"  → conductor "input"
 //!   conductor → "ui" → glass ← framebuffer
+//!   warden    → "seal" → glass        (only the broker draws the Seal and canvas)
+//!   inputd    → "chord" → warden      (the consent chord bypasses the conductor)
+//!   warden    ↔ vaultd "client0"; conductor ↔ warden "shell"
 //!   netd      ← virtio-net device (checkpoint 3)
 
 use crate::kprintln;
@@ -54,9 +57,12 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
     kprintln!("boot bundle: {}", names.join(", "));
 
     let (ui_glass, ui_conductor) = channel_handles();
+    let (seal_glass, seal_warden) = channel_handles();
+    let (chord_driver, chord_warden) = channel_handles();
+    let (shell_warden, shell_conductor) = channel_handles();
     let (events_driver, events_conductor) = channel_handles();
     let (sockets_netd, sockets_conductor) = channel_handles();
-    let (vault_server, vault_conductor) = channel_handles();
+    let (vault_server, vault_warden) = channel_handles();
     let (vault_server_media, vault_media) = channel_handles();
     let (media_events, media_conductor) = channel_handles();
 
@@ -70,7 +76,7 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
         start_one(
             &bundle,
             "glass",
-            vec![("fb", fb_handle), ("ui", ui_glass)],
+            vec![("fb", fb_handle), ("ui", ui_glass), ("seal", seal_glass)],
             vec![
                 ("width", alloc::format!("{}", fb.width).into_bytes()),
                 ("height", alloc::format!("{}", fb.height).into_bytes()),
@@ -82,7 +88,7 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
 
     // inputd: the first virtio keyboard.
     match devices.iter().find(|d| d.vendor == 0x1AF4 && d.device == 0x1052).and_then(device_handle) {
-        Some(dev) => start_one(&bundle, "inputd", vec![("device", dev), ("events", events_driver)], vec![]),
+        Some(dev) => start_one(&bundle, "inputd", vec![("device", dev), ("events", events_driver), ("chord", chord_driver)], vec![]),
         None => kprintln!("no virtio keyboard found; input disabled"),
     }
 
@@ -93,7 +99,15 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
     let have_vault = match disks.first().and_then(|d| device_handle(d)) {
         Some(dev) => {
             start_one(&bundle, "vaultd", vec![("device", dev), ("client0", vault_server), ("client1", vault_server_media)], vec![]);
-            conductor_handles.push(("vault", vault_conductor));
+            // The broker is the only holder of the Vault channel the shell
+            // uses; the conductor gets a channel to the broker instead.
+            start_one(
+                &bundle,
+                "warden",
+                vec![("vault", vault_warden), ("seal", seal_warden), ("chord", chord_warden), ("shell", shell_warden)],
+                vec![],
+            );
+            conductor_handles.push(("warden", shell_conductor));
             true
         }
         None => {

@@ -84,6 +84,8 @@ pub struct Model {
     /// being inspected (scrubbing), if any.
     pub timeline: Vec<Mark>,
     pub cursor_mark: Option<usize>,
+    /// Link and network status, shown in the top bar.
+    pub status: String,
 }
 
 pub struct Fonts {
@@ -198,6 +200,12 @@ fn draw_top(model: &Model, fonts: &mut Fonts, s: &mut Surface, l: &Layout) {
     fonts.body.draw_char(s, x, ty, '+', theme::INK_SOFT);
     let cw = fonts.body.text_width(&model.clock);
     fonts.body.draw_text(s, l.canvas.right() - cw, ty, &model.clock, theme::INK_SOFT);
+    if !model.status.is_empty() {
+        let sy = l.top.y + (l.top.h - fonts.small.cell_height()) / 2;
+        let sw = fonts.small.text_width(&model.status);
+        let sx = (l.canvas.right() - cw - u - sw).max(x + 2 * u);
+        fonts.small.draw_text(s, sx, sy, &model.status, theme::INK_SOFT);
+    }
 }
 
 fn draw_canvas(model: &Model, fonts: &mut Fonts, s: &mut Surface, l: &Layout) {

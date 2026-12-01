@@ -169,6 +169,7 @@ fn draw_boot_frame(info: &BootInfo, acpi: &acpi::Acpi, now: time::DateTime, load
         streaming: false,
         timeline: vec![],
         cursor_mark: None,
+        status: String::new(),
     };
     ui::render(&model, &mut fonts, &mut display.surface());
     display.present();

@@ -52,9 +52,10 @@ Vault log, after a real import (`lib/media`). It measures:
 - the state after a change;
 - whether undo restores the exact prior state (a full snapshot comparison).
 
-`--qemu` checks that Atrium in QEMU produces the same results line for line:
-same programs, same Vault engine, but through vaultd, mediad (FAT), glass, IPC
-and TLS to the mock.
+`--qemu` checks that Atrium in QEMU produces the same results line for line.
+It uses the same programs and the same Vault engine, but goes through vaultd,
+mediad (FAT, v2 import), the warden broker, glass, IPC and TLS to the mock.
+Approvals are given with the real consent chord, sent over QMP.
 
 **An oracle: Claude's part.** `atrium:` lines hold the program a competent model
 would write, using only the Vault's schema (the variant `atrium[key]:` is

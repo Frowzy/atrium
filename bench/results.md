@@ -3,9 +3,9 @@
 40 tasks over the 500-file corpus. Read bench/README.md before quoting any number: Claude's part is an **oracle** (the program a competent model would write), so Atrium's scores are upper bounds; times are **KLM-GOMS estimates** with an **assumed** 3.0 s per model call.
 
 Import strategies:
-- **v1 heuristics**: 500 files in 23 ms → 135 receipts, 120 photos, 115 documents, 110 notes, 20 pdfs.
-- **v2 tolerant heuristics**: 500 files in 27 ms → 200 receipts, 120 photos, 110 notes, 50 documents, 20 statements.
-- **oracle enrichment (ceiling)**: 500 files in 27 ms → 220 receipts, 120 notes, 100 photos, 40 documents, 20 statements.
+- **v1 heuristics**: 500 files in 29 ms → 135 receipts, 120 photos, 115 documents, 110 notes, 20 pdfs.
+- **v2 tolerant heuristics**: 500 files in 29 ms → 200 receipts, 120 photos, 110 notes, 50 documents, 20 statements.
+- **oracle enrichment (ceiling)**: 500 files in 30 ms → 220 receipts, 120 notes, 100 photos, 40 documents, 20 statements.
 
 ## Summary
 

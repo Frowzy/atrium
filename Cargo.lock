@@ -130,6 +130,7 @@ dependencies = [
 name = "shell"
 version = "0.1.0"
 dependencies = [
+ "proto",
  "vault",
  "web",
 ]
@@ -161,6 +162,7 @@ name = "vaultd"
 version = "0.1.0"
 dependencies = [
  "rt",
+ "shell",
  "vault",
  "virtio",
 ]
@@ -170,6 +172,15 @@ name = "virtio"
 version = "0.1.0"
 dependencies = [
  "rt",
+]
+
+[[package]]
+name = "warden"
+version = "0.1.0"
+dependencies = [
+ "rt",
+ "shell",
+ "web",
 ]
 
 [[package]]

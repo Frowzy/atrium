@@ -13,6 +13,8 @@ import http.server, json, ssl, sys, time
 ORACLE = {}
 
 def load_oracle(path):
+    """ORACLE[say] = [(key or None, actions)]: like bench.rs, a variant
+    `atrium[key]:` is used when the Vault's schema has that key."""
     say = None
     for line in open(path, encoding="utf-8"):
         line = line.strip()
@@ -20,9 +22,19 @@ def load_oracle(path):
             say = None
         elif line.startswith("say:"):
             say = line[4:].strip()
-        elif line.startswith("atrium:") and say:
-            acts = [a.strip() for a in line[7:].split(" ;; ")]
-            ORACLE[say] = acts
+        elif line.startswith("atrium") and say and ":" in line:
+            head, body = line.split(":", 1)
+            key = head[7:-1] if head.startswith("atrium[") else None
+            if head == "atrium" or key:
+                ORACLE.setdefault(say, []).append((key, [a.strip() for a in body.split(" ;; ")]))
+
+def pick(variants, system):
+    schema = system.split("What the Vault holds", 1)[-1] if "What the Vault holds" in system else ""
+    keys = set(k.strip() for line in schema.splitlines() if ":" in line for k in line.split(":", 1)[1].split(","))
+    for key, acts in reversed(variants):
+        if key and key in keys:
+            return acts
+    return next((acts for key, acts in variants if key is None), None)
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -66,7 +78,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         event("content_block_start", {"index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}})
         event("content_block_delta", {"index": 0, "delta": {"type": "signature_delta", "signature": "mock-signature"}})
         event("content_block_stop", {"index": 0})
-        acts = ORACLE.get(said)
+        acts = pick(ORACLE[said], body.get("system", "")) if said in ORACLE else None
         if acts is not None and done < len(acts) and not acts[done].startswith(("unsupported", "undo", "@")):
             program = acts[done]
             name = "vault_change" if program.split(" ")[0] in ("update", "delete", "create", "append") else "vault_query"

@@ -10,3 +10,4 @@ bench = false
 [dependencies]
 web = { path = "../web" }
 vault = { path = "../vault" }
+proto = { path = "../proto" }

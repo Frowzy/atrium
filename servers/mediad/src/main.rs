@@ -104,12 +104,25 @@ fn import(
     let mut counts: Vec<(&'static str, usize)> = Vec::new();
     let mut done = 0usize;
     let mut stored_bytes = 0u64;
+    // First pass: digests, so byte-identical copies can be marked (the
+    // earliest-modified copy is the original; same rule as the simulator).
+    let mut dedupe = media::Dedupe::default();
+    for e in files {
+        if (e.size as usize) <= MAX_CONTENT {
+            let c = vol.read(e, MAX_CONTENT).unwrap_or_default();
+            dedupe.see(&media::digest(&c), &e.modified_iso().unwrap_or_default(), &e.path);
+        }
+    }
     for chunk in files.chunks(BATCH) {
         let mut batch: Vec<(&str, Vec<(String, String)>, Vec<u8>)> = Vec::with_capacity(chunk.len());
         for e in chunk {
             let content = if (e.size as usize) <= MAX_CONTENT { vol.read(e, MAX_CONTENT).unwrap_or_default() } else { Vec::new() };
             let info = media::FileInfo { name: &e.name, path: &e.path, size: e.size as u64, modified: e.modified_iso() };
-            let (ty, mut props) = media::classify(&info, &content);
+            // v2 heuristics (docs/spikes/semantic-import.md: +5 benchmark tasks, no model).
+            let (ty, mut props) = media::tolerant::classify(&info, &content);
+            if let Some(orig) = media::prop(&props, "digest").and_then(|d| dedupe.original_of(d, &e.path)) {
+                props.push((String::from("duplicate_of"), String::from(orig)));
+            }
             props.push((String::from("source"), alloc::format!("media:{serial}")));
             match counts.iter_mut().find(|(t, _)| *t == ty) {
                 Some((_, n)) => *n += 1,

@@ -18,6 +18,7 @@ members = [
     "servers/netd",
     "servers/vaultd",
     "servers/mediad",
+    "servers/warden",
     "lib/elf",
     "lib/fat",
     "lib/media",

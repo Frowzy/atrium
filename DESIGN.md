@@ -496,3 +496,35 @@ edited into the sections above, so the original reasoning stays visible.
 **What I'd do differently starting today:** build the messy corpus and its
 answer key first, before any of the Vault, so that every component is born
 with a number attached.
+
+### After M1.3: the broker (Dec 2026)
+**What we learned**
+1. **"Atomic" was not true before this checkpoint.**
+   - What happened: the Vault flushed but had no commit records, so a power cut
+     could keep half of a batch. The undo spike's claim of exactness held only
+     while the power stayed on.
+   - Fix: commit records plus chained records. The new crash tests found that a
+     commit counts as soon as its 48-byte header reaches the disk, which is
+     correct but worth knowing.
+2. **Putting the broker in a separate process cost little, because the logic
+   was already sans-IO.** The warden is about 300 lines of wiring around
+   `lib/shell`. vaultd runs the same `vaultstore` code as the simulator, so
+   QEMU still matches it on every line (39/39). Sans-IO cores are the cheapest
+   way to move a trust boundary.
+3. **Channel identity made a good security primitive.** Only the broker's
+   channel can draw the Seal, and only the broker receives the chord. No new
+   kernel feature was needed, just careful wiring in init. The weak spot is the
+   turn boundary: the conductor tells the broker when a new request starts, so
+   it can clear taint. A trusted turn boundary needs the Prompt itself behind
+   the broker, or kernel labels (M2).
+4. **Journal records must not share a cause with the change they describe**,
+   or undoing the change deletes its own record. They now live under their own
+   cause and are written in the same commit as the change.
+
+**Reversals**
+- **The Ledger is gone as a separate idea.** The effects journal in the Vault
+  is the Ledger, the undo timeline and the audit log.
+- **v2 import ships.** Import takes two passes for duplicate detection: 517 ms
+  instead of 268 ms for 500 files.
+- **The conversation log is not mediated.** It is the conductor's own record,
+  but it can only ever add `message` objects.

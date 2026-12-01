@@ -12,6 +12,7 @@
 //!   --timeout SECS    give up after SECS (default 90)
 //!   --screenshot PATH save a PNG of the screen once all expectations are met
 //!   --type TEXT       type TEXT (then Enter) after the expectations are met
+//!   --chord           press the consent chord (Ctrl+Alt+Enter)
 //!   --after TEXT      wait for TEXT after typing (repeatable)
 //!   --interactive     keep running until QEMU exits (no expectations)
 //!   --mock            serve a local mock of the Messages API and point Atrium at it
@@ -77,7 +78,7 @@ fn main() -> ExitCode {
 }
 
 /// Server binaries packed into the boot bundle, in start order.
-const SERVERS: &[&str] = &["glass", "inputd", "netd", "vaultd", "mediad", "conductor"];
+const SERVERS: &[&str] = &["glass", "inputd", "netd", "vaultd", "warden", "mediad", "conductor"];
 
 pub fn build() -> Result<PathBuf, String> {
     provenance()?;
@@ -180,6 +181,8 @@ fn provenance() -> Result<(), String> {
 enum Step {
     Expect(String),
     Type(String),
+    /// The consent chord, Ctrl+Alt+Enter.
+    Chord,
 }
 
 struct RunOptions {
@@ -216,6 +219,7 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
         match a.as_str() {
             "--expect" | "--after" => o.steps.push(Step::Expect(val()?)),
             "--type" => o.steps.push(Step::Type(val()?)),
+            "--chord" => o.steps.push(Step::Chord),
             "--mock" => o.mock = true,
             "--fresh-vault" => o.fresh_vault = true,
             "--media" => o.media = true,
@@ -419,6 +423,12 @@ fn supervise(child: &mut Child, o: &RunOptions, serial: &Path, qmp: &Path, start
                         let q = connect_qmp(&mut qmp_conn, qmp)?;
                         q.type_text(text)?;
                         println!("  ⌨ typed {text:?} + Enter");
+                        phase += 1;
+                    }
+                    Step::Chord => {
+                        let q = connect_qmp(&mut qmp_conn, qmp)?;
+                        q.command(r#"{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ctrl"},{"type":"qcode","data":"alt"},{"type":"qcode","data":"ret"}],"hold-time":60}}"#)?;
+                        println!("  ⌨ pressed Ctrl+Alt+Enter");
                         phase += 1;
                     }
                 }
