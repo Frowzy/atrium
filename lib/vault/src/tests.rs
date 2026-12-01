@@ -314,3 +314,70 @@ fn rollback_forgets_a_half_written_change() {
     assert_eq!(v.changes_by("half").len(), 0);
     assert_eq!(v.changes_by("after").len(), 1);
 }
+
+#[test]
+fn an_encrypted_vault_needs_its_passphrase_and_leaks_nothing_to_disk() {
+    let pass = b"correct horse battery staple";
+    let mut v = Vault::format_encrypted(MemDisk::new(4096), 77, 1, pass, 1000).unwrap();
+    assert!(v.is_encrypted());
+    let mut secret = receipt(1, "import/1");
+    secret.props[0].1 = "Lease with Ms Hargreaves".into();
+    secret.content = b"Account 4471-9920, rent 1450 EUR".to_vec();
+    let id = v.put(secret).unwrap().0;
+    v.commit().unwrap();
+    let disk = v.into_device();
+    // Nothing readable on the disk: not the title, not the content.
+    for needle in [&b"Hargreaves"[..], b"4471-9920", b"Receipt", b"receipt"] {
+        assert!(!disk.durable.windows(needle.len()).any(|w| w == needle), "{:?} is on the disk in plaintext", core::str::from_utf8(needle));
+    }
+    let mut d = disk.clone();
+    assert_eq!(Vault::<MemDisk>::inspect(&mut d).unwrap(), Kind::Encrypted);
+    assert!(matches!(Vault::open(disk.clone(), 2), Err(Error::Locked)));
+    assert!(matches!(Vault::open_with(disk.clone(), 2, Some(b"wrong horse")), Err(Error::WrongKey)));
+    let mut v = Vault::open_with(disk, 2, Some(pass)).unwrap();
+    let (meta, content) = v.get(id, None).unwrap();
+    assert_eq!(meta.prop("title"), Some("Lease with Ms Hargreaves"));
+    assert_eq!(content, b"Account 4471-9920, rent 1450 EUR");
+    // Revert and new writes keep working, and survive another reopen.
+    v.put(receipt(2, "turn1")).unwrap();
+    v.commit().unwrap();
+    v.revert("turn1", "user", "undo", 3).unwrap();
+    v.commit().unwrap();
+    let v = Vault::open_with(v.into_device(), 3, Some(pass)).unwrap();
+    assert_eq!(v.stats().objects, 1, "the reverted creation is gone");
+    assert!(v.latest(id).is_some());
+}
+
+#[test]
+fn encrypted_commits_are_still_all_or_nothing_and_tampering_stops_replay() {
+    let pass = b"pw";
+    let base = {
+        let mut v = Vault::format_encrypted(MemDisk::new(8192), 5, 1, pass, 100).unwrap();
+        v.put(receipt(1, "before")).unwrap();
+        v.commit().unwrap();
+        v.into_device()
+    };
+    for keep in 0..=4 {
+        let mut d = base.clone();
+        d.hold = true;
+        let mut v = Vault::open_with(d, 1, Some(pass)).unwrap();
+        for n in 0..3 {
+            v.put(receipt(10 + n, "changeset")).unwrap();
+        }
+        v.commit().unwrap();
+        let mut disk = v.into_device().crash(keep, 0);
+        disk.hold = false;
+        let v2 = Vault::open_with(disk, 2, Some(pass)).unwrap();
+        let n = v2.changes_by("changeset").len();
+        assert_eq!(n, if keep > 3 { 3 } else { 0 }, "keep {keep}");
+    }
+    // Flip one byte inside the sealed record: authentication fails, replay stops there.
+    let mut v = Vault::open_with(base.clone(), 3, Some(pass)).unwrap();
+    v.put(receipt(7, "later")).unwrap();
+    v.commit().unwrap();
+    let mut disk = v.into_device();
+    let at = 8 * SECTOR + 48 + 20; // inside the first record's sealed payload
+    disk.durable[at] ^= 1;
+    let v = Vault::open_with(disk, 4, Some(pass)).unwrap();
+    assert_eq!(v.stats().objects, 0, "a tampered record is not trusted, nor anything after it");
+}

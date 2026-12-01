@@ -189,6 +189,18 @@ impl VaultClient {
         Ok((r.u32(msg::COUNT).unwrap_or(0), r.u32(msg::CONFLICTS).unwrap_or(0)))
     }
 
+    /// 0 open, 1 locked (needs its passphrase), 2 new (choose a passphrase).
+    pub fn lock_state(&mut self) -> Result<u8, String> {
+        let data = self.call(msg::LOCK_STATE, |w| w)?;
+        Ok(Reader::new(&data).unwrap().u8(msg::FLAG).unwrap_or(0))
+    }
+
+    /// Unlocks (or creates) the encrypted vault. The passphrase is wiped from
+    /// this buffer by the caller; it is never logged.
+    pub fn unlock(&mut self, passphrase: &[u8]) -> Result<(), String> {
+        self.call(msg::UNLOCK, |w| w.bytes(msg::TEXT, passphrase)).map(|_| ())
+    }
+
     /// What `cause` did to each object (shell::wire diff encodings).
     pub fn diff(&mut self, cause: &str) -> Result<Vec<Vec<u8>>, String> {
         let data = self.call(msg::DIFF, |w| w.str(msg::CAUSE, cause))?;

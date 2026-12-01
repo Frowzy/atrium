@@ -112,6 +112,7 @@ The spikes in docs/spikes/ explain what that means.
 | Checkpoint | Result |
 |---|---|
 | 1. Export | `export <query>` copies objects onto the USB stick under `Atrium export/`. It always needs the Seal and is journaled as external (it can't be undone, and the timeline says so). After the QEMU run, the harness reads the stick back with mtools and checks it with fsck.fat |
+| 2. Encryption | The Vault seals every record with AES-256-GCM under a key derived (PBKDF2) from a passphrase typed into the Seal: keys go keyboard → broker, never to the conductor or Claude. In QEMU, neither the conversation nor the passphrase appears on the disk image or in the log (`cargo xtask run --encrypt`) |
 
 ## Known limits (M0)
 

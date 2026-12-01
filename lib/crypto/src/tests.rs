@@ -209,3 +209,11 @@ fn drbg_is_deterministic_per_seed() {
     let x2: [u8; 48] = a.bytes();
     assert_ne!(x, x2);
 }
+
+#[test]
+fn pbkdf2_sha256_matches_known_vectors() {
+    // Vectors from Python's hashlib.pbkdf2_hmac (an independent implementation).
+    assert_eq!(crate::hex(&crate::pbkdf2_sha256(b"password", b"salt", 1)), "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+    assert_eq!(crate::hex(&crate::pbkdf2_sha256(b"password", b"salt", 4096)), "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
+    assert_eq!(crate::hex(&crate::pbkdf2_sha256(b"correct horse battery staple", &[0; 16], 1000)), "f8dd1a881bb76f3df8d0482c6815aeb91aa75a2a2c84cba585aecee1103a93bf");
+}

@@ -159,6 +159,10 @@ pub mod input {
     /// The consent chord (Ctrl+Alt+Enter). Sent only to the broker, never to
     /// the conductor: words typed into the Prompt can't approve anything.
     pub const CHORD: u8 = 0x22;
+    /// Broker → inputd: FLAG 1 = every key goes to the broker (a passphrase
+    /// is being typed), 0 = back to normal.
+    pub const SECURE: u8 = 0x23;
+    pub const FLAG: u8 = 4;
 
     pub const CODE: u8 = 1;
     pub const PRESSED: u8 = 2;
@@ -322,6 +326,10 @@ pub mod vault {
     pub const JOURNAL: u8 = 0x59;
     /// What CAUSE did to each object → RESULTS with ITEM = diff.
     pub const DIFF: u8 = 0x5A;
+    /// Unlock an encrypted vault (or, if new, create it): TEXT = passphrase → OK.
+    pub const UNLOCK: u8 = 0x5B;
+    /// → OK, FLAG: 0 open, 1 locked (needs its passphrase), 2 new (choose one).
+    pub const LOCK_STATE: u8 = 0x5C;
     // Replies; every reply carries REQ.
     pub const OK: u8 = 0x60; // ID, VERSION (put) | COUNT, CONFLICTS (revert) | stats fields
     pub const OBJECT: u8 = 0x61; // ID, VERSION, TYPE, KEY/VALUE*, CONTENT, ACTOR, CAUSE, TIME, DELETED
@@ -359,6 +367,7 @@ pub mod vault {
     pub const CHANGESET: u8 = 27;
     pub const ENTRY: u8 = 28;
     pub const TARGET: u8 = 29;
+    pub const FLAG: u8 = 30;
 
     use super::{Reader, Writer};
     use alloc::string::String;

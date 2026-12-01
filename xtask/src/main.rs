@@ -19,6 +19,7 @@
 //!   --interactive     keep running until QEMU exits (no expectations)
 //!   --mock            serve a local mock of the Messages API and point Atrium at it
 //!   --fresh-vault     start with an empty Vault disk (it persists across runs otherwise)
+//!   --encrypt         a fresh Vault disk is encrypted (the passphrase is typed at boot)
 //!   --media           attach a writable FAT16 stick image holding the 500-file test corpus
 //!                     (rebuilt each run with mkfs.fat and mcopy; exports land on it)
 //!   --smp N, --mem SIZE, --net, --ca-file PATH
@@ -232,6 +233,13 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
             "--mock" => o.mock = true,
             "--fresh-vault" => o.fresh_vault = true,
             "--media" => o.media = true,
+            "--encrypt" => {
+                // Dev only: ask for an encrypted Vault on a fresh disk.
+                let dir = root().join("target/run");
+                fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                fs::write(dir.join("encrypt"), b"1").map_err(|e| e.to_string())?;
+                o.fw_cfg.push(("opt/atrium/encrypt".into(), dir.join("encrypt")));
+            }
             "--timeout" => o.timeout = Duration::from_secs(val()?.parse().map_err(|_| "bad --timeout")?),
             "--screenshot" => o.screenshot = Some(PathBuf::from(val()?)),
             "--interactive" => o.interactive = true,

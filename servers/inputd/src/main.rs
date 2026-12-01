@@ -5,7 +5,8 @@
 
 extern crate alloc;
 
-use rt::proto::{Writer, input};
+use alloc::vec::Vec;
+use rt::proto::{Reader, Writer, input};
 use rt::{Bootstrap, DmaBuffer, Handle, println};
 use virtio::{Buf, Device};
 
@@ -49,8 +50,21 @@ fn run(dev: Handle, events: Handle, chord: Option<Handle>) -> rt::Result<()> {
     for (slot, h) in heads.iter_mut().enumerate().take(slots) {
         *h = slot;
     }
+    // While a passphrase is typed (the broker says so), every key goes to the
+    // broker on the chord channel, and none to the conductor.
+    let mut secure = false;
+    let waits: Vec<Handle> = core::iter::once(irq).chain(chord).collect();
     loop {
-        rt::wait(&[irq], None)?;
+        let which = rt::wait(&waits, None)?;
+        if which == 1 {
+            while let Ok((data, _)) = rt::try_recv(waits[1]) {
+                if let Some(r) = Reader::new(&data).filter(|r| r.kind == input::SECURE) {
+                    secure = r.u8(input::FLAG).unwrap_or(0) != 0;
+                    println!("inputd: secure input {}", if secure { "on (keys go to the broker)" } else { "off" });
+                }
+            }
+            continue;
+        }
         rt::irq_ack(irq)?;
         device.isr();
         while let Some((id, _len)) = queue.pop_used() {
@@ -78,13 +92,17 @@ fn run(dev: Handle, events: Handle, chord: Option<Handle>) -> rt::Result<()> {
                     }
                     chord_enter = value != 0;
                 } else {
+                    let to = match (secure, chord) {
+                        (true, Some(c)) => c,
+                        _ => events,
+                    };
                     let msg = Writer::new(input::KEY).u32(input::CODE, code as u32).u32(input::PRESSED, value).finish();
-                    let _ = rt::send(events, &msg, &[]);
+                    let _ = rt::send(to, &msg, &[]);
                     if value != 0 && !ctrl && !alt {
                         if let Some(c) = keymap(code, shift, caps) {
                             let mut b = [0u8; 4];
                             let msg = Writer::new(input::TEXT).str(input::CHAR, c.encode_utf8(&mut b)).finish();
-                            let _ = rt::send(events, &msg, &[]);
+                            let _ = rt::send(to, &msg, &[]);
                         }
                     }
                 }

@@ -87,6 +87,9 @@ fn main(mut boot: Bootstrap) {
     let chord = boot.take("chord");
     let media = boot.take("media");
     let mut vault = vault;
+    if !unlock(&mut vault, glass, chord) {
+        return;
+    }
     let desk = match shell::desk::Desk::open(&mut RemoteStore(&mut vault)) {
         Ok(d) => d,
         Err(e) => {
@@ -132,6 +135,113 @@ fn main(mut boot: Bootstrap) {
                     println!("warden: channel {which} closed ({e:?})");
                     return;
                 }
+            }
+        }
+    }
+}
+
+/// An encrypted Vault waits for its passphrase. The broker asks for it in
+/// the Seal and puts inputd in secure mode, so every key comes here and none
+/// reaches the conductor (or Claude). The passphrase goes to vaultd and is
+/// wiped; it is never logged or drawn (the Seal shows dots).
+fn unlock(vault: &mut VaultClient, glass: Handle, chord: Option<Handle>) -> bool {
+    let state = match vault.lock_state() {
+        Ok(s) => s,
+        Err(e) => {
+            println!("warden: cannot ask the Vault its state: {e}");
+            return false;
+        }
+    };
+    if state == 0 {
+        return true;
+    }
+    let Some(chord) = chord else {
+        println!("warden: the Vault is locked and there is no keyboard to unlock it");
+        return false;
+    };
+    let secure = |on: bool| {
+        let _ = rt::send(chord, &Writer::new(input::SECURE).u8(input::FLAG, on as u8).finish(), &[]);
+    };
+    let new = state == 2;
+    println!("warden: {}", if new { "the Vault is new: choose a passphrase" } else { "the Vault is locked: waiting for the passphrase" });
+    secure(true);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut first: Option<Vec<u8>> = None;
+    let mut note = String::new();
+    let wipe = |b: &mut Vec<u8>| {
+        b.iter_mut().for_each(|x| *x = 0);
+        b.clear();
+    };
+    loop {
+        let ask = match (new, first.is_some()) {
+            (true, false) => "Choose a passphrase for the Vault (8+ characters)",
+            (true, true) => "Type the same passphrase again",
+            _ => "The Vault is locked: type your passphrase",
+        };
+        let dots: String = core::iter::repeat_n('•', buf.len().min(40)).collect();
+        let status = format!("{ask}, then Enter  {dots}{note}");
+        let _ = rt::send(glass, &Writer::new(ui::SET_SEAL).str(ui::TEXT, "Unlocking: keys go to the Seal, not to Claude").str(ui::STATUS, &status).finish(), &[]);
+        let card = Writer::new(ui::SET_CARD)
+            .u32(ui::INDEX, 0)
+            .str(ui::TITLE, if new { "A new, encrypted Vault" } else { "The Vault is locked" })
+            .str(ui::COLUMN, "")
+            .str(ui::CELL, "Your things are encrypted on this disk.")
+            .str(ui::CELL, "Type the passphrase: the Seal below takes it;")
+            .str(ui::CELL, "neither Claude nor the conversation ever sees it.")
+            .u8(ui::PINNED, 1)
+            .finish();
+        let _ = rt::send(glass, &card, &[]);
+        if rt::wait(&[chord], None).is_err() {
+            return false;
+        }
+        while let Ok((data, _)) = rt::try_recv(chord) {
+            let Some(r) = Reader::new(&data) else { continue };
+            match r.kind {
+                input::TEXT => buf.extend_from_slice(r.get(input::CHAR).unwrap_or(&[])),
+                input::KEY if r.u32(input::PRESSED).unwrap_or(0) != 0 => match r.u32(input::CODE).map(|c| c as u16) {
+                    Some(input::KEY_BACKSPACE) => {
+                        while buf.pop().is_some_and(|b| b & 0xC0 == 0x80) {}
+                    }
+                    Some(input::KEY_ENTER) => {
+                        note.clear();
+                        if new && first.is_none() {
+                            if buf.len() < 8 {
+                                note = String::from("  (at least 8 characters)");
+                                wipe(&mut buf);
+                            } else {
+                                first = Some(core::mem::take(&mut buf));
+                                println!("warden: type the passphrase again");
+                            }
+                            continue;
+                        }
+                        if let Some(mut f) = first.take() {
+                            let same = f == buf;
+                            wipe(&mut f);
+                            if !same {
+                                note = String::from("  (they didn't match; choose again)");
+                                println!("warden: the passphrases didn't match");
+                                wipe(&mut buf);
+                                continue;
+                            }
+                        }
+                        let result = vault.unlock(&buf);
+                        wipe(&mut buf);
+                        match result {
+                            Ok(()) => {
+                                secure(false);
+                                println!("warden: {}", if new { "the Vault is encrypted with the new passphrase" } else { "the Vault is unlocked" });
+                                let _ = rt::send(glass, &Writer::new(ui::SET_CARD).u32(ui::INDEX, 0).finish(), &[]);
+                                return true;
+                            }
+                            Err(e) => {
+                                println!("warden: unlock failed: {e}");
+                                note = format!("  ({e}; try again)");
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
             }
         }
     }

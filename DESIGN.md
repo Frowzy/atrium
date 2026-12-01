@@ -628,3 +628,18 @@ week, even on a budget. Every number here is an upper bound on Claude's part.
 4. **Writing FAT against three independent oracles** (mkfs.fat, fsck.fat,
    mtools) caught nothing. That was the point: the oracle-first habit from M0
    made plumbing boring.
+
+### After M2.2: the encrypted Vault (Dec 2026)
+**What we learned**
+1. **The trusted input path generalised cheaply.** The chord channel from
+   M1.3 became a "secure mode": while the broker asks for a passphrase, every
+   key goes to it. That took one flag in inputd. Owning the screen (the Seal)
+   and the keys (secure mode) in one process is what makes "Claude never sees
+   your passphrase" a structural claim rather than a promise.
+2. **Encryption meant rethinking nonces.** The log can roll back after a crash
+   and reuse sequence numbers, so a nonce built from them would repeat under
+   the same key, which breaks GCM. A per-session random prefix plus a counter
+   avoids that. The power-cut tests now run on encrypted vaults too.
+3. **The vault test oracle extends to a "nothing in plaintext on disk"
+   check**, in unit tests and on the real QEMU disk image. A cheap test that
+   would have caught a leaky format immediately.

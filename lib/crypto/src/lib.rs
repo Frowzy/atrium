@@ -100,6 +100,40 @@ pub fn hmac(alg: HashAlg, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
 }
 
 /// HKDF-Extract (RFC 5869).
+/// PBKDF2-HMAC-SHA256 (RFC 8018) for one 32-byte block: turns a passphrase
+/// into a key, slowly on purpose.
+pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    use sha2::Sha256;
+    // HMAC with the key's inner and outer states computed once.
+    let mut k = [0u8; 64];
+    if password.len() > 64 {
+        k[..32].copy_from_slice(&Sha256::digest(password));
+    } else {
+        k[..password.len()].copy_from_slice(password);
+    }
+    let (mut inner, mut outer) = (Sha256::new(), Sha256::new());
+    inner.update(&k.map(|b| b ^ 0x36));
+    outer.update(&k.map(|b| b ^ 0x5c));
+    let prf = |parts: &[&[u8]]| {
+        let mut i = inner.clone();
+        for p in parts {
+            i.update(p);
+        }
+        let mut o = outer.clone();
+        o.update(&i.finish());
+        o.finish()
+    };
+    let mut u = prf(&[salt, &1u32.to_be_bytes()]);
+    let mut out = u;
+    for _ in 1..iterations {
+        u = prf(&[&u]);
+        for (o, x) in out.iter_mut().zip(u) {
+            *o ^= x;
+        }
+    }
+    out
+}
+
 pub fn hkdf_extract(alg: HashAlg, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
     let zeros = alloc::vec![0u8; alg.len()];
     hmac(alg, if salt.is_empty() { &zeros } else { salt }, &[ikm])

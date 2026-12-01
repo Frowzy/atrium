@@ -99,7 +99,12 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
     let disks: Vec<&Arc<PciDevice>> = devices.iter().filter(|d| d.vendor == 0x1AF4 && d.device == 0x1042).collect();
     let have_vault = match disks.first().and_then(|d| device_handle(d)) {
         Some(dev) => {
-            start_one(&bundle, "vaultd", vec![("device", dev), ("client0", vault_server), ("client1", vault_server_media)], vec![]);
+            // Dev builds may ask for an encrypted Vault on a fresh disk.
+            let mut vcfg: Vec<(&str, Vec<u8>)> = vec![];
+            if crate::fwcfg::file("opt/atrium/encrypt").is_some() {
+                vcfg.push(("vault.encrypt", b"1".to_vec()));
+            }
+            start_one(&bundle, "vaultd", vec![("device", dev), ("client0", vault_server), ("client1", vault_server_media)], vcfg);
             // The broker is the only holder of the Vault channel the shell
             // uses; the conductor gets a channel to the broker instead.
             let mut warden = vec![("vault", vault_warden), ("seal", seal_warden), ("chord", chord_warden), ("shell", shell_warden)];

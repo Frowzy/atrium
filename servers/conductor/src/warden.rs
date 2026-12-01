@@ -49,7 +49,9 @@ impl Warden {
                     }
                 }
                 Err(Error::ShouldWait) => {
-                    rt::wait(&[self.ch], Some(60_000_000)).map_err(|e| alloc::format!("broker timeout: {e:?}"))?;
+                    // No timeout: the broker may be waiting for the person
+                    // to unlock the Vault.
+                    rt::wait(&[self.ch], None).map_err(|e| alloc::format!("broker channel: {e:?}"))?;
                 }
                 Err(e) => return Err(alloc::format!("broker channel: {e:?}")),
             }

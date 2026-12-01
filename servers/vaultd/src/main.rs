@@ -44,27 +44,36 @@ fn main(mut boot: Bootstrap) {
     };
     let serial = blk.id();
     let t0 = rt::now_us();
-    let mut vault = match Vault::open_or_format(Disk(blk), rt::random_u64(), rt::unix_time()) {
-        Ok((v, formatted)) => {
-            if formatted {
-                println!("vaultd: disk {serial:?} had no vault; formatted a new one");
+    let mut disk = Disk(blk);
+    // An encrypted vault (or a new one, when asked to encrypt) waits locked
+    // for its passphrase, which reaches us only from the broker.
+    let encrypt = boot.config_str("vault.encrypt").is_some();
+    let kind = Vault::inspect(&mut disk).unwrap_or(vault::Kind::Unformatted);
+    let mut locked: Option<(Disk, bool)> = None;
+    let mut vault = None;
+    match kind {
+        vault::Kind::Encrypted => {
+            println!("vaultd: vault on {serial:?} is encrypted; locked until the broker unlocks it");
+            locked = Some((disk, false));
+        }
+        vault::Kind::Unformatted if encrypt => {
+            println!("vaultd: disk {serial:?} has no vault; it will be encrypted with the passphrase the person chooses");
+            locked = Some((disk, true));
+        }
+        _ => match Vault::open_or_format(disk, rt::random_u64(), rt::unix_time()) {
+            Ok((v, formatted)) => {
+                if formatted {
+                    println!("vaultd: disk {serial:?} had no vault; formatted a new one");
+                }
+                announce(&v, &serial, t0);
+                vault = Some(v);
             }
-            v
-        }
-        Err(e) => {
-            println!("vaultd: cannot open vault: {e:?}");
-            return;
-        }
-    };
-    let s = vault.stats();
-    println!(
-        "vaultd: vault open on {serial:?}: {} objects, {} versions, {} KiB of {} MiB used (replayed in {} ms)",
-        s.objects,
-        s.versions,
-        s.used_bytes / 1024,
-        s.capacity_bytes >> 20,
-        (rt::now_us() - t0) / 1000
-    );
+            Err(e) => {
+                println!("vaultd: cannot open vault: {e:?}");
+                return;
+            }
+        },
+    }
 
     loop {
         let Ok(i) = rt::wait(&clients, None) else { return };
@@ -74,8 +83,22 @@ fn main(mut boot: Bootstrap) {
         loop {
             match rt::try_recv(ch) {
                 Ok((data, _)) => {
-                    let (reply, w) = handle(&mut vault, &data);
-                    wrote |= w;
+                    let reply = match vault.as_mut() {
+                        Some(v) => {
+                            let (reply, w) = handle(v, &data);
+                            wrote |= w;
+                            reply
+                        }
+                        None => {
+                            let t_open = rt::now_us();
+                            let (reply, opened) = handle_locked(&mut locked, &data, &serial);
+                            if let Some(v) = opened {
+                                announce(&v, &serial, t_open);
+                                vault = Some(v);
+                            }
+                            reply
+                        }
+                    };
                     replies.push(reply);
                 }
                 Err(Error::ShouldWait) => break,
@@ -83,13 +106,68 @@ fn main(mut boot: Bootstrap) {
             }
         }
         if wrote {
-            if let Err(e) = vault.commit() {
-                println!("vaultd: commit failed: {e:?}");
+            if let Some(v) = vault.as_mut() {
+                if let Err(e) = v.commit() {
+                    println!("vaultd: commit failed: {e:?}");
+                }
             }
         }
         for r in replies {
             let _ = rt::send(ch, &r, &[]);
         }
+    }
+}
+
+/// PBKDF2 rounds for new vaults: slow enough to make guessing costly,
+/// fast enough to unlock in a few seconds even under emulation.
+const KDF_ITERATIONS: u32 = 100_000;
+
+fn announce(v: &Vault<Disk>, serial: &str, t0: u64) {
+    let s = v.stats();
+    println!(
+        "vaultd: vault open on {serial:?}{}: {} objects, {} versions, {} KiB of {} MiB used (opened in {} ms)",
+        if v.is_encrypted() { " (encrypted)" } else { "" },
+        s.objects,
+        s.versions,
+        s.used_bytes / 1024,
+        s.capacity_bytes >> 20,
+        (rt::now_us() - t0) / 1000
+    );
+}
+
+/// Requests while locked: only the lock state and the passphrase.
+fn handle_locked(locked: &mut Option<(Disk, bool)>, data: &[u8], serial: &str) -> (Vec<u8>, Option<Vault<Disk>>) {
+    let Some(r) = Reader::new(data) else { return (err(0, "malformed"), None) };
+    let req = r.u32(msg::REQ).unwrap_or(0);
+    let new = locked.as_ref().is_some_and(|(_, n)| *n);
+    match r.kind {
+        msg::LOCK_STATE => (Writer::new(msg::OK).u32(msg::REQ, req).u8(msg::FLAG, if new { 2 } else { 1 }).finish(), None),
+        msg::UNLOCK => {
+            let pass = r.get(msg::TEXT).unwrap_or(&[]).to_vec();
+            let Some((mut disk, new)) = locked.take() else { return (err(req, "not locked"), None) };
+            let t = rt::now_us();
+            let result = if new {
+                Vault::format_encrypted(disk, rt::random_u64(), rt::unix_time(), &pass, KDF_ITERATIONS).map_err(|e| alloc::format!("{e:?}"))
+            } else {
+                match Vault::<Disk>::check_passphrase(&mut disk, &pass) {
+                    Ok(true) => Vault::open_with(disk, rt::random_u64(), Some(&pass)).map_err(|e| alloc::format!("{e:?}")),
+                    Ok(false) => {
+                        *locked = Some((disk, false));
+                        Err(String::from("wrong passphrase"))
+                    }
+                    Err(e) => Err(alloc::format!("{e:?}")),
+                }
+            };
+            println!("vaultd: key derivation took {} ms", (rt::now_us() - t) / 1000);
+            match result {
+                Ok(v) => {
+                    println!("vaultd: {serial:?} {}", if new { "encrypted with a new passphrase" } else { "unlocked" });
+                    (Writer::new(msg::OK).u32(msg::REQ, req).finish(), Some(v))
+                }
+                Err(e) => (err_text(req, &e), None),
+            }
+        }
+        _ => (err_text(req, "the vault is locked"), None),
     }
 }
 
@@ -226,6 +304,7 @@ fn handle(v: &mut Vault<Disk>, data: &[u8]) -> (Vec<u8>, bool) {
             }
             Err(e) => (err_text(req, &e), false),
         },
+        msg::LOCK_STATE => (Writer::new(msg::OK).u32(msg::REQ, req).u8(msg::FLAG, 0).finish(), false),
         msg::STATS => {
             let s = v.stats();
             (
