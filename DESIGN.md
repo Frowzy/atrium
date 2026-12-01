@@ -668,3 +668,28 @@ week, even on a budget. Every number here is an upper bound on Claude's part.
    tested anything. Starting the clock when the first batch is stored put six
    of eight cuts mid-import. The same will apply to cutting power during an
    export or an unlock.
+
+### After M2.4: USB (Dec 2026)
+**What we learned**
+1. **The largest driver also worked on its first boot.** That was the
+   payoff of splitting it: everything that doesn't touch hardware (TRBs,
+   contexts, rings, descriptors, BOT, HID) went into `lib/usb` with host
+   tests first. The driver was then mostly sequencing. Two "failures" on the
+   way were in our own test scripts (log lines expected in the wrong order),
+   not in the driver. The caveat from M2.3 stands: QEMU's models are lenient,
+   and physical hardware is still the real test.
+2. **Routing every keyboard through one process kept the trust model
+   intact.** USB keys go to inputd exactly like virtio keys. So the consent
+   chord and the passphrase's secure mode needed no change, and the whole
+   benchmark, chords included, ran on a USB keyboard.
+3. **USB broke an assumption we hadn't written down.** "A physical chord"
+   assumed the keyboard belongs to the person. Over USB, anything can say it
+   is a keyboard. Keyboards that appear after startup are now a lower trust
+   class: they can type but not approve. That's recorded in the red-team
+   doc as a first step, not a fix. New hardware classes deserve a pass over
+   the trust model, not just a driver.
+4. **Hot-plug changed the shape of mediad, not only usbd.** "A disk present
+   at boot" became "media that come and go". The conductor learned to say a
+   drive was removed, and an export with no stick fails plainly. Testing it
+   needed QEMU block nodes that outlive an unplugged device. Without
+   re-plugging, the harness would never have exercised that path.

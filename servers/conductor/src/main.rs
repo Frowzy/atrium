@@ -295,6 +295,12 @@ impl Conductor {
                 );
                 self.medium = Some((label, files, bytes));
             }
+            m::REMOVED => {
+                let label = r.string(m::LABEL);
+                println!("conductor: medium {label:?} removed");
+                self.ui.add(Speaker::System, &format!("Drive “{label}” was removed."));
+                self.medium = None;
+            }
             m::PROGRESS => {
                 let (done, files) = (r.u64(m::DONE).unwrap_or(0), r.u64(m::FILES).unwrap_or(0));
                 if self.task.as_deref().is_some_and(|t| t.starts_with("importing 0/")) {

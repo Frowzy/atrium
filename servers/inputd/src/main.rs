@@ -17,15 +17,93 @@ const EVENT_SIZE: usize = 8;
 const BUFFERS: usize = 64;
 
 fn main(mut boot: Bootstrap) {
-    let dev = boot.take("device").expect("no device capability");
+    // A virtio keyboard (QEMU) and/or USB keyboards (keys from usbd).
+    let dev = boot.take("device");
+    let usb = boot.take("usb");
     let events = boot.take("events").expect("no events channel");
     let chord = boot.take("chord");
-    if let Err(e) = run(dev, events, chord) {
+    if let Err(e) = run(dev, usb, events, chord) {
         println!("inputd: device setup failed: {e:?}");
     }
 }
 
-fn run(dev: Handle, events: Handle, chord: Option<Handle>) -> rt::Result<()> {
+/// Keyboard state, and where keys go. Every keyboard, whatever its bus,
+/// comes through here, so the consent chord and secure mode have one home.
+struct Keys {
+    shift: bool,
+    caps: bool,
+    ctrl: bool,
+    alt: bool,
+    /// Set while the Enter of a consent chord is down, so its release is swallowed too.
+    chord_enter: bool,
+    /// While a passphrase is typed (the broker says so), every key goes to
+    /// the broker on the chord channel, and none to the conductor.
+    secure: bool,
+    events: Handle,
+    chord: Option<Handle>,
+}
+
+impl Keys {
+    /// `trusted`: the keyboard was there at startup (virtio's always is).
+    fn key(&mut self, code: u16, value: u32, trusted: bool) {
+        match code {
+            input::KEY_LEFTSHIFT | input::KEY_RIGHTSHIFT => self.shift = value != 0,
+            input::KEY_LEFTCTRL | 97 => self.ctrl = value != 0,
+            56 | 100 => self.alt = value != 0,
+            58 if value == 1 => self.caps = !self.caps,
+            _ => {}
+        }
+        // The consent chord, Ctrl+Alt+Enter, goes to the broker only.
+        if code == input::KEY_ENTER && ((self.ctrl && self.alt && value != 0) || self.chord_enter) {
+            if value == 1 {
+                if let Some(c) = self.chord {
+                    if trusted {
+                        let _ = rt::send(c, &Writer::new(input::CHORD).finish(), &[]);
+                        println!("inputd: consent chord → broker");
+                    } else {
+                        let _ = rt::send(c, &Writer::new(input::CHORD_REFUSED).finish(), &[]);
+                        println!("inputd: consent chord from a keyboard plugged in after startup: refused");
+                    }
+                }
+            }
+            self.chord_enter = value != 0;
+            return;
+        }
+        let to = match (self.secure, self.chord) {
+            (true, Some(c)) => c,
+            _ => self.events,
+        };
+        let msg = Writer::new(input::KEY).u32(input::CODE, code as u32).u32(input::PRESSED, value).finish();
+        let _ = rt::send(to, &msg, &[]);
+        if value != 0 && !self.ctrl && !self.alt {
+            if let Some(c) = keymap(code, self.shift, self.caps) {
+                let mut b = [0u8; 4];
+                let msg = Writer::new(input::TEXT).str(input::CHAR, c.encode_utf8(&mut b)).finish();
+                let _ = rt::send(to, &msg, &[]);
+            }
+        }
+    }
+}
+
+/// USB keyboards don't repeat keys themselves; the host does (HID 1.11 §7.2.4).
+const REPEAT_DELAY_US: u64 = 500_000;
+const REPEAT_EVERY_US: u64 = 33_000;
+
+/// Keys that repeat while held: not Enter, Esc, Tab, modifiers or locks.
+fn repeats(code: u16) -> bool {
+    !matches!(code, 1 | 15 | 28 | 29 | 42 | 54 | 56 | 58 | 69 | 70 | 96 | 97 | 100 | 125 | 126)
+}
+
+struct Virtio {
+    device: Device,
+    irq: Handle,
+    queue: virtio::Queue,
+    buffers: DmaBuffer,
+    slots: usize,
+    heads: Vec<usize>,
+}
+
+fn open_virtio(dev: Handle) -> rt::Result<Virtio> {
     let device = Device::open(dev)?;
     device.negotiate(0)?;
     let irq = rt::pci::irq(dev, 0)?;
@@ -39,83 +117,104 @@ fn run(dev: Handle, events: Handle, chord: Option<Handle>) -> rt::Result<()> {
     device.driver_ok();
     queue.notify();
     println!("inputd: keyboard ready ({slots} event buffers)");
-
-    let mut shift = false;
-    let mut caps = false;
-    let (mut ctrl, mut alt) = (false, false);
-    // Set while the Enter of a consent chord is down, so its release is swallowed too.
-    let mut chord_enter = false;
     let mut heads = alloc::vec![usize::MAX; queue.size as usize];
     // Descriptor ids were handed out in order: id -> buffer slot.
     for (slot, h) in heads.iter_mut().enumerate().take(slots) {
         *h = slot;
     }
-    // While a passphrase is typed (the broker says so), every key goes to the
-    // broker on the chord channel, and none to the conductor.
-    let mut secure = false;
-    let waits: Vec<Handle> = core::iter::once(irq).chain(chord).collect();
-    loop {
-        let which = rt::wait(&waits, None)?;
-        if which == 1 {
-            while let Ok((data, _)) = rt::try_recv(waits[1]) {
-                if let Some(r) = Reader::new(&data).filter(|r| r.kind == input::SECURE) {
-                    secure = r.u8(input::FLAG).unwrap_or(0) != 0;
-                    println!("inputd: secure input {}", if secure { "on (keys go to the broker)" } else { "off" });
-                }
-            }
-            continue;
-        }
-        rt::irq_ack(irq)?;
-        device.isr();
-        while let Some((id, _len)) = queue.pop_used() {
-            let slot = heads.get(id as usize).copied().unwrap_or(0).min(slots - 1);
+    Ok(Virtio { device, irq, queue, buffers, slots, heads })
+}
+
+impl Virtio {
+    fn service(&mut self, keys: &mut Keys) -> rt::Result<()> {
+        rt::irq_ack(self.irq)?;
+        self.device.isr();
+        while let Some((id, _len)) = self.queue.pop_used() {
+            let slot = self.heads.get(id as usize).copied().unwrap_or(0).min(self.slots - 1);
             let off = slot * EVENT_SIZE;
-            let ev = &buffers.slice()[off..off + EVENT_SIZE];
+            let ev = &self.buffers.slice()[off..off + EVENT_SIZE];
             let kind = u16::from_le_bytes([ev[0], ev[1]]);
             let code = u16::from_le_bytes([ev[2], ev[3]]);
             let value = u32::from_le_bytes([ev[4], ev[5], ev[6], ev[7]]);
             if kind == EV_KEY {
-                match code {
-                    input::KEY_LEFTSHIFT | input::KEY_RIGHTSHIFT => shift = value != 0,
-                    input::KEY_LEFTCTRL | 97 => ctrl = value != 0,
-                    56 | 100 => alt = value != 0,
-                    58 if value == 1 => caps = !caps,
-                    _ => {}
-                }
-                // The consent chord, Ctrl+Alt+Enter, goes to the broker only.
-                if code == input::KEY_ENTER && ((ctrl && alt && value != 0) || chord_enter) {
-                    if value == 1 {
-                        if let Some(c) = chord {
-                            let _ = rt::send(c, &Writer::new(input::CHORD).finish(), &[]);
-                            println!("inputd: consent chord → broker");
-                        }
-                    }
-                    chord_enter = value != 0;
-                } else {
-                    let to = match (secure, chord) {
-                        (true, Some(c)) => c,
-                        _ => events,
-                    };
-                    let msg = Writer::new(input::KEY).u32(input::CODE, code as u32).u32(input::PRESSED, value).finish();
-                    let _ = rt::send(to, &msg, &[]);
-                    if value != 0 && !ctrl && !alt {
-                        if let Some(c) = keymap(code, shift, caps) {
-                            let mut b = [0u8; 4];
-                            let msg = Writer::new(input::TEXT).str(input::CHAR, c.encode_utf8(&mut b)).finish();
-                            let _ = rt::send(to, &msg, &[]);
-                        }
-                    }
-                }
+                keys.key(code, value, true);
             }
             // Give the buffer back to the device.
-            let b = Buf { phys: buffers.phys + off as u64, len: EVENT_SIZE as u32, device_writes: true };
-            if let Some(new_id) = queue.push(&[b]) {
-                if let Some(h) = heads.get_mut(new_id as usize) {
+            let b = Buf { phys: self.buffers.phys + off as u64, len: EVENT_SIZE as u32, device_writes: true };
+            if let Some(new_id) = self.queue.push(&[b]) {
+                if let Some(h) = self.heads.get_mut(new_id as usize) {
                     *h = slot;
                 }
             }
         }
-        queue.notify();
+        self.queue.notify();
+        Ok(())
+    }
+}
+
+fn run(dev: Option<Handle>, usb: Option<Handle>, events: Handle, chord: Option<Handle>) -> rt::Result<()> {
+    let mut virtio = match dev {
+        Some(d) => Some(open_virtio(d)?),
+        None => None,
+    };
+    if usb.is_some() {
+        println!("inputd: taking keys from USB keyboards");
+    }
+    let mut keys = Keys { shift: false, caps: false, ctrl: false, alt: false, chord_enter: false, secure: false, events, chord };
+    let mut waits: Vec<Handle> = Vec::new();
+    let mut slot = |h: Option<Handle>| {
+        h.map(|h| {
+            waits.push(h);
+            waits.len() - 1
+        })
+    };
+    let irq_at = slot(virtio.as_ref().map(|v| v.irq));
+    let chord_at = slot(chord);
+    let usb_at = slot(usb);
+    // The USB key being held, whether its keyboard is trusted, and when it next repeats.
+    let mut held: Option<(u16, bool, u64)> = None;
+    loop {
+        let timeout = held.map(|(_, _, at)| at.saturating_sub(rt::now_us()).max(1));
+        let which = match rt::wait(&waits, timeout) {
+            Ok(i) => Some(i),
+            Err(rt::Error::TimedOut) => None,
+            Err(e) => return Err(e),
+        };
+        if which.is_some() && which == chord_at {
+            while let Ok((data, _)) = rt::try_recv(waits[which.unwrap()]) {
+                if let Some(r) = Reader::new(&data).filter(|r| r.kind == input::SECURE) {
+                    keys.secure = r.u8(input::FLAG).unwrap_or(0) != 0;
+                    println!("inputd: secure input {}", if keys.secure { "on (keys go to the broker)" } else { "off" });
+                }
+            }
+        }
+        if which.is_some() && which == irq_at {
+            if let Some(v) = virtio.as_mut() {
+                v.service(&mut keys)?;
+            }
+        }
+        // USB keys: always drained first, so a release that has arrived
+        // stops the repeat before it fires.
+        if let Some(i) = usb_at {
+            while let Ok((data, _)) = rt::try_recv(waits[i]) {
+                let Some(r) = Reader::new(&data).filter(|r| r.kind == input::KEY) else { continue };
+                let code = r.u32(input::CODE).unwrap_or(0) as u16;
+                let value = r.u32(input::PRESSED).unwrap_or(0);
+                let trusted = r.u8(input::TRUSTED).unwrap_or(0) != 0;
+                keys.key(code, value, trusted);
+                if value == 1 && repeats(code) {
+                    held = Some((code, trusted, rt::now_us() + REPEAT_DELAY_US));
+                } else if value == 0 && held.is_some_and(|(c, _, _)| c == code) {
+                    held = None;
+                }
+            }
+        }
+        if let Some((code, trusted, at)) = held {
+            if rt::now_us() >= at {
+                keys.key(code, 2, trusted);
+                held = Some((code, trusted, at + REPEAT_EVERY_US));
+            }
+        }
     }
 }
 

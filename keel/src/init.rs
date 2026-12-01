@@ -7,6 +7,7 @@
 //!   inputd    → "chord" → warden      (the consent chord bypasses the conductor)
 //!   warden    ↔ vaultd "client0"; conductor ↔ warden "shell"; warden → mediad "export"
 //!   netd      ← virtio-net device (checkpoint 3)
+//!   usbd      ← xHCI controller; "keys" → inputd, "media"/"blocks" → mediad
 
 use crate::kprintln;
 use crate::loader::{self, BundleEntry};
@@ -66,6 +67,10 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
     let (vault_server, vault_warden) = channel_handles();
     let (vault_server_media, vault_media) = channel_handles();
     let (media_events, media_conductor) = channel_handles();
+    let (keys_usbd, keys_inputd) = channel_handles();
+    let (usbmedia_usbd, usbmedia_mediad) = channel_handles();
+    let (blocks_usbd, blocks_mediad) = channel_handles();
+    let xhci = devices.iter().find(|d| (d.class, d.subclass, d.prog_if) == (0x0C, 0x03, 0x30));
 
     // glass: the framebuffer, write-combined.
     if info.has_framebuffer != 0 {
@@ -87,10 +92,24 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
         );
     }
 
-    // inputd: the first virtio keyboard.
-    match devices.iter().find(|d| d.vendor == 0x1AF4 && d.device == 0x1052).and_then(device_handle) {
-        Some(dev) => start_one(&bundle, "inputd", vec![("device", dev), ("events", events_driver), ("chord", chord_driver)], vec![]),
-        None => kprintln!("no virtio keyboard found; input disabled"),
+    // inputd: the first virtio keyboard, and USB keyboards through usbd.
+    let virtio_kbd = devices.iter().find(|d| d.vendor == 0x1AF4 && d.device == 0x1052).and_then(device_handle);
+    if virtio_kbd.is_some() || xhci.is_some() {
+        let mut h = vec![("events", events_driver), ("chord", chord_driver)];
+        if let Some(dev) = virtio_kbd {
+            h.push(("device", dev));
+        }
+        if xhci.is_some() {
+            h.push(("usb", keys_inputd));
+        }
+        start_one(&bundle, "inputd", h, vec![]);
+    } else {
+        kprintln!("no keyboard found (virtio or USB); input disabled");
+    }
+
+    // usbd: the xHCI controller (USB keyboards and sticks).
+    if let Some(dev) = xhci.and_then(|d| device_handle(d)) {
+        start_one(&bundle, "usbd", vec![("device", dev), ("keys", keys_usbd), ("media", usbmedia_usbd), ("blocks", blocks_usbd)], vec![]);
     }
 
     let mut conductor_handles = vec![("ui", ui_conductor), ("input", events_conductor)];
@@ -115,7 +134,7 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
             let mut warden = vec![("vault", vault_warden), ("seal", seal_warden), ("chord", chord_warden), ("shell", shell_warden)];
             // Exports to the stick are external effects: only the broker,
             // after the Seal, can ask mediad for them.
-            if disks.len() > 1 {
+            if disks.len() > 1 || xhci.is_some() {
                 warden.push(("media", export_warden));
             }
             start_one(&bundle, "warden", warden, vec![]);
@@ -128,10 +147,19 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
         }
     };
 
-    // mediad: a second disk stands in for removable media (a USB stick).
+    // mediad: USB sticks through usbd; in QEMU, a second virtio disk can
+    // stand in for one.
     if have_vault {
-        if let Some(dev) = disks.get(1).and_then(|d| device_handle(d)) {
-            start_one(&bundle, "mediad", vec![("device", dev), ("vault", vault_media), ("events", media_events), ("export", export_mediad)], vec![]);
+        let stick = disks.get(1).and_then(|d| device_handle(d));
+        if stick.is_some() || xhci.is_some() {
+            let mut h = vec![("vault", vault_media), ("events", media_events), ("export", export_mediad)];
+            if let Some(dev) = stick {
+                h.push(("device", dev));
+            } else {
+                h.push(("usb", usbmedia_mediad));
+                h.push(("blocks", blocks_mediad));
+            }
+            start_one(&bundle, "mediad", h, vec![]);
             conductor_handles.push(("media", media_conductor));
         }
     }

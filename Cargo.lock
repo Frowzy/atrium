@@ -158,6 +158,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "usb"
+version = "0.1.0"
+
+[[package]]
+name = "usbd"
+version = "0.1.0"
+dependencies = [
+ "rt",
+ "usb",
+]
+
+[[package]]
 name = "vault"
 version = "0.1.0"
 dependencies = [

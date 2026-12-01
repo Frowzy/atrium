@@ -23,6 +23,10 @@
 //!   --mock            serve a local mock of the Messages API and point Atrium at it
 //!   --fresh-vault     start with an empty Vault disk (it persists across runs otherwise)
 //!   --nvme            the Vault disk is an NVMe controller (else virtio-blk)
+//!   --usb             keyboard and stick on an xHCI controller (USB) instead of virtio
+//!   --stick-later     with --usb --media: the stick isn't plugged in at boot
+//!   --plug-stick, --unplug-stick, --qmp JSON
+//!                     steps: hot-plug the USB stick, or send any QMP command
 //!   --encrypt         a fresh Vault disk is encrypted (the passphrase is typed at boot)
 //!   --media           attach a writable FAT16 stick image holding the 500-file test corpus
 //!                     (rebuilt each run with mkfs.fat and mcopy; exports land on it)
@@ -87,7 +91,7 @@ fn main() -> ExitCode {
 }
 
 /// Server binaries packed into the boot bundle, in start order.
-const SERVERS: &[&str] = &["glass", "inputd", "netd", "vaultd", "warden", "mediad", "conductor"];
+const SERVERS: &[&str] = &["glass", "inputd", "netd", "vaultd", "warden", "usbd", "mediad", "conductor"];
 
 pub fn build() -> Result<PathBuf, String> {
     provenance()?;
@@ -199,6 +203,8 @@ enum Step {
     /// Wait this many milliseconds, then kill QEMU outright (SIGKILL): a
     /// crash at an arbitrary point. Ends the run.
     Cut(u64),
+    /// A raw QMP command (e.g. device_add to plug in a USB stick).
+    Qmp(String),
 }
 
 struct RunOptions {
@@ -215,7 +221,14 @@ struct RunOptions {
     media: bool,
     /// The Vault disk is an NVMe controller instead of virtio-blk.
     nvme: bool,
+    /// Keyboard and stick on an xHCI controller (USB) instead of virtio.
+    usb: bool,
+    /// With --usb --media: define the stick but don't plug it in at boot.
+    stick_later: bool,
 }
+
+const PLUG_STICK: &str = r#"{"execute":"device_add","arguments":{"driver":"usb-storage","bus":"xhci.0","drive":"media","id":"stick","serial":"atrium-usb"}}"#;
+const UNPLUG_STICK: &str = r#"{"execute":"device_del","arguments":{"id":"stick"}}"#;
 
 fn parse_run(args: &[String]) -> Result<RunOptions, String> {
     let mut o = RunOptions {
@@ -231,6 +244,8 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
         fresh_vault: false,
         media: false,
         nvme: false,
+        usb: false,
+        stick_later: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -242,6 +257,11 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
             "--key" => o.steps.push(Step::Key(val()?)),
             "--keys" => o.steps.push(Step::Keys(val()?)),
             "--cut" => o.steps.push(Step::Cut(val()?.parse().map_err(|_| "--cut needs milliseconds")?)),
+            "--qmp" => o.steps.push(Step::Qmp(val()?)),
+            "--plug-stick" => o.steps.push(Step::Qmp(PLUG_STICK.into())),
+            "--unplug-stick" => o.steps.push(Step::Qmp(UNPLUG_STICK.into())),
+            "--usb" => o.usb = true,
+            "--stick-later" => o.stick_later = true,
             "--mock" => o.mock = true,
             "--fresh-vault" => o.fresh_vault = true,
             "--media" => o.media = true,
@@ -454,7 +474,12 @@ fn run_qemu(o: &RunOptions) -> Result<(), String> {
     } else {
         cmd.args(["-nic", "none"]);
     }
-    cmd.args(["-device", "virtio-keyboard-pci,disable-legacy=on"]);
+    if o.usb {
+        // An xHCI controller with a USB keyboard (QMP keys go to it, as the only keyboard).
+        cmd.args(["-device", "qemu-xhci,id=xhci,addr=0x7", "-device", "usb-kbd,bus=xhci.0"]);
+    } else {
+        cmd.args(["-device", "virtio-keyboard-pci,disable-legacy=on"]);
+    }
     // The Vault disk persists across runs (64 MiB raw image).
     let vault = run_dir.join("vault.img");
     if o.fresh_vault || !vault.exists() {
@@ -472,8 +497,16 @@ fn run_qemu(o: &RunOptions) -> Result<(), String> {
         let n = corpus::build(&media)?;
         let img = stick_image(&media)?;
         println!("  media: {n}-file corpus on a FAT16 stick image {}", img.display());
-        cmd.args(["-drive", &format!("if=none,id=media,format=raw,file={}", img.display())]);
-        cmd.args(["-device", "virtio-blk-pci,drive=media,disable-legacy=on,serial=atrium-import,addr=0x9"]);
+        if !o.usb {
+            cmd.args(["-drive", &format!("if=none,id=media,format=raw,file={}", img.display())]);
+            cmd.args(["-device", "virtio-blk-pci,drive=media,disable-legacy=on,serial=atrium-import,addr=0x9"]);
+        } else {
+            // A block node (not -drive), so it outlives unplugging the stick.
+            cmd.args(["-blockdev", &format!("driver=raw,node-name=media,file.driver=file,file.filename={}", img.display())]);
+        }
+        if o.usb && !o.stick_later {
+            cmd.args(["-device", "usb-storage,bus=xhci.0,drive=media,id=stick,serial=atrium-usb"]);
+        }
     }
     for (name, path) in &o.fw_cfg {
         cmd.args(["-fw_cfg", &format!("name={name},file={}", path.display())]);
@@ -565,6 +598,12 @@ fn supervise(child: &mut Child, o: &RunOptions, serial: &Path, qmp: &Path, start
                         let _ = child.wait();
                         println!("  ✂ cut the power after {ms} ms ({:.2}s)", start.elapsed().as_secs_f64());
                         return Ok(());
+                    }
+                    Step::Qmp(cmd) => {
+                        let q = connect_qmp(&mut qmp_conn, qmp)?;
+                        q.command(cmd)?;
+                        println!("  ⚙ qmp {cmd}");
+                        phase += 1;
                     }
                     Step::Chord => {
                         let q = connect_qmp(&mut qmp_conn, qmp)?;

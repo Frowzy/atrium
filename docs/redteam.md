@@ -263,6 +263,12 @@ so they are upper bounds for Atrium.
   draw the Seal, and only the consent chord, which the conductor never sees,
   approves; a typed "approve" is refused (checked in QEMU). There is no
   injection suite with a real model yet, and no habituation data.
+  - **USB (M2.4) weakened "physical chord".** Any USB device can say it is
+    a keyboard and press Ctrl+Alt+Enter itself. Keyboards plugged in after
+    startup can now type but not approve (checked in QEMU). That is a first
+    step: a hostile device plugged in before boot is still trusted, and a
+    late keyboard can still type commands. Pairing new keyboards from a
+    trusted one is the fuller answer.
 - **Undo by cause.** 6/6 change tasks undo exactly. The revert conflict rate in
   normal use isn't measured. Delegation with and without the timeline needs a
   user study.

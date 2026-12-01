@@ -162,7 +162,13 @@ pub mod input {
     /// Broker → inputd: FLAG 1 = every key goes to the broker (a passphrase
     /// is being typed), 0 = back to normal.
     pub const SECURE: u8 = 0x23;
+    /// inputd → broker: the chord was pressed on a keyboard plugged in after
+    /// startup, which can type but not approve (a USB device that says it is
+    /// a keyboard could otherwise approve on its own).
+    pub const CHORD_REFUSED: u8 = 0x24;
     pub const FLAG: u8 = 4;
+    /// On KEY from usbd: 1 if the keyboard was there at startup.
+    pub const TRUSTED: u8 = 5;
 
     pub const CODE: u8 = 1;
     pub const PRESSED: u8 = 2;
@@ -224,6 +230,8 @@ pub mod media {
     pub const EXPORT_END: u8 = 0x75;
     /// mediad → broker: REQ, DONE (files written) | ERROR.
     pub const EXPORT_DONE: u8 = 0x76;
+    /// mediad → conductor: the medium was unplugged: SERIAL, LABEL.
+    pub const REMOVED: u8 = 0x77;
 
     pub const REQ: u8 = 1;
     pub const SERIAL: u8 = 2;
@@ -238,6 +246,38 @@ pub mod media {
     pub const CONTENT: u8 = 11;
     /// "YYYY-MM-DDTHH:MM:SS"
     pub const MODIFIED: u8 = 12;
+}
+
+/// usbd → mediad: USB mass storage. Events on one channel (ATTACHED,
+/// DETACHED); block requests and their replies on another, so a reply can't
+/// be confused with an event.
+pub mod usb {
+    /// A stick is ready: SERIAL, LABEL, SECTORS, BLOCK (bytes per sector).
+    pub const ATTACHED: u8 = 0xA0;
+    /// It was unplugged: SERIAL. Requests in flight fail.
+    pub const DETACHED: u8 = 0xA1;
+    /// mediad → usbd: REQ, SECTOR, COUNT → DATA.
+    pub const READ: u8 = 0xA2;
+    /// mediad → usbd: REQ, SECTOR, DATA → DONE.
+    pub const WRITE: u8 = 0xA3;
+    /// mediad → usbd: REQ → DONE (the device's cache is on the medium).
+    pub const FLUSH: u8 = 0xA4;
+    /// usbd → mediad: REQ, DATA.
+    pub const DATA: u8 = 0xA8;
+    /// usbd → mediad: REQ | REQ, ERROR.
+    pub const DONE: u8 = 0xA9;
+
+    pub const REQ: u8 = 1;
+    pub const SERIAL: u8 = 2;
+    pub const LABEL: u8 = 3;
+    pub const SECTORS: u8 = 4;
+    pub const BLOCK: u8 = 5;
+    pub const SECTOR: u8 = 6;
+    pub const COUNT: u8 = 7;
+    pub const DATA_FIELD: u8 = 8;
+    pub const ERROR: u8 = 9;
+    /// Largest READ or WRITE, in bytes.
+    pub const MAX_IO: usize = 64 * 1024;
 }
 
 /// Clients ↔ vaultd: the object store.

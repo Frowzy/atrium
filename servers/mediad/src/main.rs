@@ -1,5 +1,6 @@
-//! mediad: removable media (a USB-stick stand-in in M1). Reads the FAT volume
-//! on a virtio disk and imports its files into the Vault as typed objects.
+//! mediad: removable media. Reads the FAT volume on a USB stick (through
+//! usbd) or on a virtio disk standing in for one, and imports its files into
+//! the Vault as typed objects.
 //! Foreign filesystems are parsed here, in their own process, never in vaultd.
 #![no_std]
 #![no_main]
@@ -10,7 +11,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use fat::{Disk, Volume};
-use rt::proto::{Reader, Writer, media as msg};
+use rt::proto::{Reader, Writer, media as msg, usb};
 use rt::vault::VaultClient;
 use rt::{Bootstrap, Error, Handle, println};
 use virtio::blk::Blk;
@@ -21,20 +22,76 @@ rt::entry!(main);
 const MAX_CONTENT: usize = 2 << 20;
 const BATCH: usize = 32;
 
-struct BlkDisk(Blk);
+/// The medium's blocks: a virtio disk (QEMU's stand-in) or a USB stick
+/// through usbd.
+enum MediaDisk {
+    Virtio(Blk),
+    Usb(UsbDisk),
+}
 
-impl Disk for BlkDisk {
-    fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), fat::Error> {
-        self.0.read(sector, buf).map_err(|_| fat::Error::Io)
+/// Block I/O as requests to usbd, which owns the USB controller.
+struct UsbDisk {
+    ch: Handle,
+    next: u32,
+}
+
+impl UsbDisk {
+    fn call(&mut self, w: Writer) -> Result<Vec<u8>, fat::Error> {
+        self.next = self.next.wrapping_add(1);
+        let req = self.next;
+        rt::send(self.ch, &w.u32(usb::REQ, req).finish(), &[]).map_err(|_| fat::Error::Io)?;
+        loop {
+            let (data, _) = rt::recv(self.ch).map_err(|_| fat::Error::Io)?;
+            let Some(r) = Reader::new(&data) else { continue };
+            if r.u32(usb::REQ) != Some(req) {
+                continue; // a late reply to an abandoned request
+            }
+            if r.str(usb::ERROR).is_some() {
+                return Err(fat::Error::Io);
+            }
+            return Ok(r.get(usb::DATA_FIELD).unwrap_or(&[]).to_vec());
+        }
     }
 }
 
-impl fat::DiskMut for BlkDisk {
+impl Disk for MediaDisk {
+    fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), fat::Error> {
+        match self {
+            MediaDisk::Virtio(b) => b.read(sector, buf).map_err(|_| fat::Error::Io),
+            MediaDisk::Usb(u) => {
+                for (i, chunk) in buf.chunks_mut(usb::MAX_IO).enumerate() {
+                    let at = sector + (i * usb::MAX_IO / 512) as u64;
+                    let w = Writer::new(usb::READ).u64(usb::SECTOR, at).u32(usb::COUNT, chunk.len().div_ceil(512) as u32);
+                    let data = u.call(w)?;
+                    if data.len() < chunk.len() {
+                        return Err(fat::Error::Io);
+                    }
+                    chunk.copy_from_slice(&data[..chunk.len()]);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl fat::DiskMut for MediaDisk {
     fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), fat::Error> {
-        self.0.write(sector, buf).map_err(|_| fat::Error::Io)
+        match self {
+            MediaDisk::Virtio(b) => b.write(sector, buf).map_err(|_| fat::Error::Io),
+            MediaDisk::Usb(u) => {
+                for (i, chunk) in buf.chunks(usb::MAX_IO).enumerate() {
+                    let at = sector + (i * usb::MAX_IO / 512) as u64;
+                    u.call(Writer::new(usb::WRITE).u64(usb::SECTOR, at).bytes(usb::DATA_FIELD, chunk))?;
+                }
+                Ok(())
+            }
+        }
     }
     fn flush(&mut self) -> Result<(), fat::Error> {
-        self.0.flush().map_err(|_| fat::Error::Io)
+        match self {
+            MediaDisk::Virtio(b) => b.flush().map_err(|_| fat::Error::Io),
+            MediaDisk::Usb(u) => u.call(Writer::new(usb::FLUSH)).map(|_| ()),
+        }
     }
 }
 
@@ -49,26 +106,65 @@ fn stamp(iso: &str) -> (u16, u8, u8, u8, u8, u8) {
 }
 
 fn main(mut boot: Bootstrap) {
-    let dev = boot.take("device").expect("no media device");
     let events = boot.take("events").expect("no events channel");
     let mut vault = VaultClient::new(boot.take("vault").expect("no vault channel"));
     // The broker's channel: approved exports only (it holds the Seal).
     let export = boot.take("export");
+    // A virtio disk standing in for a stick (dev builds), or real USB
+    // sticks from usbd, which come and go.
+    let dev = boot.take("device");
+    let usb_events = boot.take("usb");
+    let usb_blocks = boot.take("blocks");
 
-    let mut blk = match Blk::open(dev) {
-        Ok(b) => b,
-        Err(e) => {
-            println!("mediad: device setup failed: {e:?}");
-            return;
-        }
+    if let Some(dev) = dev {
+        let mut blk = match Blk::open(dev) {
+            Ok(b) => b,
+            Err(e) => {
+                println!("mediad: device setup failed: {e:?}");
+                return;
+            }
+        };
+        let serial = blk.id();
+        serve(MediaDisk::Virtio(blk), &serial, events, export, None, &mut vault);
+        return;
+    }
+    let (Some(usb_events), Some(usb_blocks)) = (usb_events, usb_blocks) else {
+        println!("mediad: no media to serve");
+        return;
     };
-    let serial = blk.id();
-    let mut vol = match Volume::open(BlkDisk(blk)) {
+    println!("mediad: waiting for USB sticks");
+    let waits: Vec<Handle> = core::iter::once(usb_events).chain(export).collect();
+    loop {
+        // Between sticks: exports fail plainly.
+        let Ok(which) = rt::wait(&waits, None) else { return };
+        while let Ok((data, _)) = rt::try_recv(waits[which]) {
+            let Some(r) = Reader::new(&data) else { continue };
+            match r.kind {
+                usb::ATTACHED if which == 0 => {
+                    let serial = r.string(usb::SERIAL);
+                    let disk = MediaDisk::Usb(UsbDisk { ch: usb_blocks, next: 0 });
+                    serve(disk, &serial, events, export, Some(usb_events), &mut vault);
+                }
+                msg::EXPORT_END if which == 1 => {
+                    let w = Writer::new(msg::EXPORT_DONE).u32(msg::REQ, r.u32(msg::REQ).unwrap_or(0)).u64(msg::DONE, 0).str(msg::ERROR, "no USB stick is plugged in");
+                    let _ = rt::send(waits[1], &w.finish(), &[]);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Serves one medium until it goes away (USB) or forever (virtio).
+fn serve(disk: MediaDisk, serial: &str, events: Handle, export: Option<Handle>, usb_events: Option<Handle>, vault: &mut VaultClient) {
+    let serial = String::from(serial);
+    let mut vol = match Volume::open(disk) {
         Ok(v) => v,
         Err(e) => {
             println!("mediad: {serial:?} has no readable FAT volume: {e:?}");
             let m = Writer::new(msg::MEDIUM).str(msg::SERIAL, &serial).str(msg::ERROR, "unreadable medium").finish();
             let _ = rt::send(events, &m, &[]);
+            wait_for_removal(usb_events);
             return;
         }
     };
@@ -76,6 +172,7 @@ fn main(mut boot: Bootstrap) {
         Ok(e) => e,
         Err(e) => {
             println!("mediad: cannot list {serial:?}: {e:?}");
+            wait_for_removal(usb_events);
             return;
         }
     };
@@ -91,7 +188,9 @@ fn main(mut boot: Bootstrap) {
         .finish();
     let _ = rt::send(events, &m, &[]);
 
-    let channels: Vec<Handle> = core::iter::once(events).chain(export).collect();
+    let channels: Vec<Handle> = core::iter::once(events).chain(export).chain(usb_events).collect();
+    let export_at = export.map(|_| 1);
+    let usb_at = usb_events.map(|_| channels.len() - 1);
     let (mut written, mut failed): (u64, Option<String>) = (0, None);
     loop {
         let Ok(which) = rt::wait(&channels, None) else { return };
@@ -100,12 +199,21 @@ fn main(mut boot: Bootstrap) {
                 Ok((data, _)) => {
                     let Some(r) = Reader::new(&data) else { continue };
                     let req = r.u32(msg::REQ).unwrap_or(0);
+                    if Some(which) == usb_at {
+                        if r.kind == usb::DETACHED {
+                            println!("mediad: {serial:?} was removed");
+                            let m = Writer::new(msg::REMOVED).str(msg::SERIAL, &serial).str(msg::LABEL, &label).finish();
+                            let _ = rt::send(events, &m, &[]);
+                            return;
+                        }
+                        continue;
+                    }
                     match r.kind {
                         msg::IMPORT if which == 0 => {
                             let cause = r.string(msg::CAUSE);
-                            import(&mut vol, &files, &mut vault, events, req, &cause, &serial);
+                            import(&mut vol, &files, vault, events, req, &cause, &serial);
                         }
-                        msg::EXPORT_FILE if which == 1 => {
+                        msg::EXPORT_FILE if Some(which) == export_at => {
                             if failed.is_none() {
                                 match vol.create(&r.string(msg::PATH), r.get(msg::CONTENT).unwrap_or(&[]), stamp(&r.string(msg::MODIFIED))) {
                                     Ok(_) => written += 1,
@@ -113,13 +221,13 @@ fn main(mut boot: Bootstrap) {
                                 }
                             }
                         }
-                        msg::EXPORT_END if which == 1 => {
+                        msg::EXPORT_END if Some(which) == export_at => {
                             println!("mediad: exported {written} files to {serial:?}{}", failed.as_ref().map(|e| alloc::format!(" (stopped: {e})")).unwrap_or_default());
                             let mut w = Writer::new(msg::EXPORT_DONE).u32(msg::REQ, req).u64(msg::DONE, written);
                             if let Some(e) = failed.take() {
                                 w = w.str(msg::ERROR, &e);
                             }
-                            let _ = rt::send(channels[1], &w.finish(), &[]);
+                            let _ = rt::send(channels[which], &w.finish(), &[]);
                             written = 0;
                         }
                         _ => {}
@@ -132,8 +240,18 @@ fn main(mut boot: Bootstrap) {
     }
 }
 
+/// An unreadable USB stick: wait until it's pulled out before taking the next.
+fn wait_for_removal(usb_events: Option<Handle>) {
+    let Some(ch) = usb_events else { return };
+    while let Ok((data, _)) = rt::recv(ch) {
+        if Reader::new(&data).is_some_and(|r| r.kind == usb::DETACHED) {
+            return;
+        }
+    }
+}
+
 fn import(
-    vol: &mut Volume<BlkDisk>,
+    vol: &mut Volume<MediaDisk>,
     files: &[&fat::Entry],
     vault: &mut VaultClient,
     events: Handle,

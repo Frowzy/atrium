@@ -32,6 +32,7 @@ pub struct PciDevice {
     pub device: u16,
     pub class: u8,
     pub subclass: u8,
+    pub prog_if: u8,
     cfg: u64,
     pub bars: [Bar; 6],
     pub msix: Option<Msix>,
@@ -133,6 +134,7 @@ fn probe(cfg: u64, bus: u8, dev: u8, func: u8, id: u32, header: u8) -> Option<Pc
         device: (id >> 16) as u16,
         class: 0,
         subclass: 0,
+        prog_if: 0,
         cfg,
         bars: [Bar::default(); 6],
         msix: None,
@@ -141,6 +143,7 @@ fn probe(cfg: u64, bus: u8, dev: u8, func: u8, id: u32, header: u8) -> Option<Pc
     let class = d.read32(0x08);
     d.class = (class >> 24) as u8;
     d.subclass = (class >> 16) as u8;
+    d.prog_if = (class >> 8) as u8;
     if header & 0x7F != 0 {
         return Some(d); // bridges: no BARs to hand out
     }
@@ -215,6 +218,7 @@ pub fn describe(d: &PciDevice) -> &'static str {
         (0x8086, 0x2930) => "ICH9 SMBus",
         (0x1234, 0x1111) => "VGA",
         _ if (d.class, d.subclass) == (0x01, 0x08) => "NVMe",
+        _ if (d.class, d.subclass, d.prog_if) == (0x0C, 0x03, 0x30) => "xHCI (USB)",
         _ => "device",
     }
 }

@@ -78,6 +78,8 @@ struct Warden {
     cards: u32,
     /// mediad's export channel (the attached USB stick), if any.
     media: Option<Handle>,
+    /// A one-off line for the Seal (shown until the next action).
+    notice: Option<String>,
 }
 
 fn main(mut boot: Bootstrap) {
@@ -97,7 +99,7 @@ fn main(mut boot: Bootstrap) {
             return;
         }
     };
-    let mut w = Warden { vault, desk, glass, conductor, cards: 0, media };
+    let mut w = Warden { vault, desk, glass, conductor, cards: 0, media, notice: None };
     let sh = w.desk.current();
     let lenses = sh.canvas.iter().filter(|v| v.lens.is_some()).count();
     println!(
@@ -128,6 +130,10 @@ fn main(mut boot: Bootstrap) {
                         let _ = rt::send(conductor, &reply, &[]);
                     } else if Reader::new(&data).is_some_and(|r| r.kind == input::CHORD) {
                         w.on_chord();
+                    } else if Reader::new(&data).is_some_and(|r| r.kind == input::CHORD_REFUSED) {
+                        println!("warden: a keyboard plugged in after startup pressed the chord; not approved");
+                        w.notice = Some(String::from("that keyboard was plugged in after startup and can't approve; use the one you started with"));
+                        w.draw();
                     }
                 }
                 Err(Error::ShouldWait) => break,
@@ -585,8 +591,9 @@ impl Warden {
 
         let d = self.desk.current().delegation.clone();
         let grants = format!("Claude may: read the Vault · change up to {} things{}", d.max_objects, if d.delete { "" } else { ", no deletes" });
+        let notice = self.notice.take().map(|n| format!("{n} · ")).unwrap_or_default();
         let status = match self.desk.current().pending() {
-            Some((what, why)) => format!("approve? {what} ({why}) — Ctrl+Alt+Enter"),
+            Some((what, why)) => format!("{notice}approve? {what} ({why}) — Ctrl+Alt+Enter"),
             None if self.desk.current().tainted => String::from("read external content: changes need approval"),
             None => String::from("0 tasks"),
         };
