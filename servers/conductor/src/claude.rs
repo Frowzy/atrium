@@ -17,9 +17,9 @@ const API_VERSION: &str = "2026-10-21";
 const BETAS: &str = "server-side-fallback-2026-07-01";
 
 const SYSTEM: &str = "You are Claude, running as the shell of Atrium, an experimental Claude-first operating system. \
-This is milestone M0 \"Spark\": everything on screen, from the bootloader to the TLS stack carrying this conversation, \
-was written from scratch. The display renders plain text in a monospace font, so answer in short plain paragraphs: \
-no Markdown headings, tables or code fences. Keep replies brief unless asked for detail.";
+Everything on screen, from the bootloader to the TLS stack carrying this conversation, was written from scratch. \
+The display renders plain text in a monospace font, so answer in short plain paragraphs: no Markdown headings, \
+tables or code fences. Keep replies brief unless asked for detail.";
 
 pub enum ClaudeEvent {
     LinkReady { suite: &'static str, ms: u64 },
@@ -34,6 +34,8 @@ struct Stream {
     response: web::Response,
     sse: web::Sse,
     blocks: Vec<Value>,
+    /// Streamed tool inputs (input_json_delta), by block index.
+    partial: Vec<String>,
     error_body: Vec<u8>,
     stop_reason: String,
     output_tokens: i64,
@@ -43,6 +45,8 @@ struct Stream {
 pub struct Claude {
     pub https: Https,
     key: String,
+    system: String,
+    tools: Option<Value>,
     history: Vec<Value>,
     waiting: VecDeque<()>,
     inflight: Option<Stream>,
@@ -53,7 +57,13 @@ impl Claude {
         // Without a key we send a placeholder: a credential-injecting egress
         // proxy can substitute the real one, so the guest never holds it.
         let key = key.map(|k| k.trim().to_string()).unwrap_or_else(|| String::from("atrium-placeholder"));
-        Claude { https, key, history: Vec::new(), waiting: VecDeque::new(), inflight: None }
+        Claude { https, key, system: String::from(SYSTEM), tools: None, history: Vec::new(), waiting: VecDeque::new(), inflight: None }
+    }
+
+    /// Sets the system prompt and tools for the next requests.
+    pub fn set_context(&mut self, system: String, tools: Option<Value>) {
+        self.system = system;
+        self.tools = tools;
     }
 
     /// Restores a conversation saved in the Vault (append-only, unchanged).
@@ -77,7 +87,16 @@ impl Claude {
     }
 
     pub fn ask(&mut self, net: &mut Net, text: &str) {
-        self.history.push(Value::obj(vec![("role", "user".into()), ("content", text.into())]));
+        self.say(net, text.into());
+    }
+
+    /// Answers tool calls: `results` are tool_result content blocks.
+    pub fn continue_with(&mut self, net: &mut Net, results: Vec<Value>) {
+        self.say(net, Value::Array(results));
+    }
+
+    fn say(&mut self, net: &mut Net, content: Value) {
+        self.history.push(Value::obj(vec![("role", "user".into()), ("content", content)]));
         if self.https.is_ready() && self.inflight.is_none() {
             self.send(net);
         } else {
@@ -87,16 +106,19 @@ impl Claude {
     }
 
     fn send(&mut self, net: &mut Net) {
-        let body = Value::obj(vec![
+        let mut fields = vec![
             ("model", MODEL.into()),
             ("max_tokens", Value::int(8192)),
             ("stream", Value::Bool(true)),
-            ("system", SYSTEM.into()),
+            ("system", self.system.as_str().into()),
             ("output_config", Value::obj(vec![("effort", "low".into())])),
             ("fallbacks", "default".into()),
-            ("messages", Value::Array(self.history.clone())),
-        ])
-        .to_json();
+        ];
+        if let Some(t) = &self.tools {
+            fields.push(("tools", t.clone()));
+        }
+        fields.push(("messages", Value::Array(self.history.clone())));
+        let body = Value::obj(fields).to_json();
         let host = self.https.host.clone();
         let req = web::request(
             "POST",
@@ -116,6 +138,7 @@ impl Claude {
             response: web::Response::new(),
             sse: web::Sse::default(),
             blocks: Vec::new(),
+            partial: Vec::new(),
             error_body: Vec::new(),
             stop_reason: String::new(),
             output_tokens: 0,
@@ -232,8 +255,19 @@ fn handle_sse(s: &mut Stream, ev: &web::SseEvent) -> Option<ClaudeEvent> {
             let block = data.get("content_block")?.clone();
             if s.blocks.len() <= index {
                 s.blocks.resize(index + 1, Value::Null);
+                s.partial.resize(index + 1, String::new());
             }
             s.blocks[index] = block;
+            None
+        }
+        "content_block_stop" => {
+            let index = data.get("index")?.as_i64()? as usize;
+            let block = s.blocks.get_mut(index)?;
+            if block.str("type") == Some("tool_use") {
+                let raw = s.partial.get(index).map(String::as_str).unwrap_or("");
+                let input = if raw.trim().is_empty() { Value::Object(Vec::new()) } else { json::parse(raw).unwrap_or(Value::Object(Vec::new())) };
+                block.set("input", input);
+            }
             None
         }
         "content_block_delta" => {
@@ -253,6 +287,10 @@ fn handle_sse(s: &mut Stream, ev: &web::SseEvent) -> Option<ClaudeEvent> {
                 }
                 "signature_delta" => {
                     block.append_str("signature", delta.str("signature")?);
+                    None
+                }
+                "input_json_delta" => {
+                    s.partial.get_mut(index)?.push_str(delta.str("partial_json")?);
                     None
                 }
                 _ => None,

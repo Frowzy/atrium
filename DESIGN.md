@@ -409,3 +409,90 @@ atrium/
 - `cargo xtask e2e`: a QMP script types "Say hello in five words". It asserts that the SSE `message_stop` event arrives and the text appears in a serial mirror of the frame, and saves a `screendump` PNG for a person to look at.
 - `cargo xtask e2e --mock`: the same run against a host-side mock SSE server with a dev CA, so CI needs no key and spends no tokens.
 - A provenance check that fails if any crate outside the workspace appears.
+
+## 14. Lessons and reversals (updated at every checkpoint)
+
+Each checkpoint answers two questions: *what did we learn that challenges this design*, and
+*what would we do differently if starting today*. Reversals are recorded here, not silently
+edited into the sections above, so the original reasoning stays visible.
+
+### After M1.2 (Dec 2026)
+**What we learned**
+1. **The transcript UI appeared by default.** Nobody chose a chat app, but the easiest thing to
+   build was a scrolling log, so that's what got built. Defaults from today's chatbots pull hard;
+   the canvas needs to be designed on purpose (docs/redteam.md ★2).
+2. **The Vault became files in disguise.** One blob plus string properties per imported file is
+   BFS/WinFS again. Nothing distinguishes the receipt's own text from a guess or a correction
+   (★1). Reversal: sources + claims, event-sourced, with projections (redteam.md §2).
+3. **Authority sits with processes, not intents.** The conductor holds every capability for
+   the whole session, so a Seal bolted on later would be decoration (★3). Reversal: a broker
+   and intent-scoped delegations land *before* any write tool (alternatives.md §3).
+4. **Plumbing was the bulk of the work, and it was tractable.** TLS, TCP, FAT and the Vault log
+   took most of the lines, and all of them converged quickly because each had an oracle (RFC
+   vectors, mkfs.fat, power-cut injection). The novel parts have no oracle yet, so they're at
+   risk of being judged by demos. Reversal: the benchmark comes before M1.3 (docs/m1.md).
+5. **Mock-driven development has a ceiling.** The mock Messages API proves the plumbing, but
+   it's scripted: it can't tell us whether Claude writes good queries, picks the right objects
+   or wastes tokens. Every bet in the kill-criteria table needs the real model.
+6. **The synthetic corpus is too clean.** Every receipt has `Merchant:`/`Date:`/`Total:` lines,
+   so heuristics score perfectly and enrichment can't show its value. A benchmark corpus needs
+   mess (scans, inconsistent formats, duplicates) and ground truth.
+7. **Undo by cause has a sharp edge.** Revert skips objects someone changed later, so conflicts
+   are real; external effects (email, payment) can't be undone at all. Undo is a strong local
+   guarantee, not a universal one, and the UI must say which is which.
+8. **Hand-written TLV protocols are cheap per message and expensive per feature.** Every service
+   added a protocol module on both sides. The broker's typed effects should come from an IDL.
+
+**What I'd do differently starting today**
+- Build the host simulator and the benchmark in week one, and connect the real model as early
+  as possible: ideas get judged in seconds, against a baseline, not in a QEMU demo.
+- Start the Vault as a claims log from day one. The log engine is the same; only the payload
+  differs, and migrating later is harder than starting right.
+- Draw a state-first canvas from M0, with the conversation as a short-lived control channel.
+- Put the broker in before the first tool, so no code path ever gives the model raw authority.
+- Spend less on plumbing breadth (HTTP keep-alive tuning, FAT long-name edge cases) until the
+  novel parts have been measured.
+
+### After checkpoint 2.5: measurement (Dec 2026)
+**What we learned**
+1. **Under honest conditions, Atrium was behind.** On a messy corpus, with a
+   *perfect* model writing the programs, the shipped import gets 20 of 40 tasks
+   right against 26 for a modelled folder-and-apps user. It scores 0 of 8 on
+   sums. The tidy corpus had hidden this completely. Speed and effort were never
+   the problem (about 1 step and 16 s per task against 28 steps and 40 s); being
+   right was.
+2. **Meaning at import is the bet's load-bearing wall.** Better local
+   heuristics reach 25 and ideal enrichment reaches 35. Almost all of the gap is
+   in what import understands, not in how Claude asks. "No filesystem" stands
+   or falls with enrichment quality, which is still unmeasured (no key).
+3. **"Results go to the screen, not through the model" works, and has a cost.**
+   Claude received 41× less data than a conventional function-call API would
+   have sent it. But tasks that need per-item judgement ("title each untitled
+   note by its content") become inexpressible: the model never sees all items,
+   and a changeset can't carry a different value per object. A deliberate
+   per-item path is needed (map over items, or the model reads in pages).
+4. **Totals are all-or-nothing.** One unread receipt photo makes a sum wrong.
+   Any view that aggregates must say what it couldn't count, and it now does.
+5. **The simulator paid for itself immediately.** It found an undo bug (a
+   cancelled-out later change counted as a conflict) and two UTF-8 crashes in
+   import, and QEMU agreed with it on 39 of 39 results. Ideas now take seconds
+   to test.
+6. **Undo by cause is exact and cheap.** It restored the exact prior state in
+   6 of 6 change tasks and kept a later change when an earlier one was undone.
+   Whether it makes people delegate more is still an open question that only
+   people can answer.
+
+**Reversals**
+- **Default order.** Unsorted results are now "most recent first". It was
+  insertion order, which differed between machines and made "open my note about
+  X" arbitrary.
+- **The conversation stops being the desktop.** The canvas shows views, and
+  the conversation keeps only the last exchange. This was decided in the
+  red-team and is now implemented in glass and the conductor.
+- **Revert compares states**, not who wrote last.
+- **The plan.** v2 heuristics ship next. Enrichment becomes claims. The claims
+  spike moves ahead of lenses.
+
+**What I'd do differently starting today:** build the messy corpus and its
+answer key first, before any of the Vault, so that every component is born
+with a number attached.

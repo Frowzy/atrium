@@ -6,7 +6,6 @@
 
 extern crate alloc;
 
-mod classify;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -109,7 +108,8 @@ fn import(
         let mut batch: Vec<(&str, Vec<(String, String)>, Vec<u8>)> = Vec::with_capacity(chunk.len());
         for e in chunk {
             let content = if (e.size as usize) <= MAX_CONTENT { vol.read(e, MAX_CONTENT).unwrap_or_default() } else { Vec::new() };
-            let (ty, mut props) = classify::classify(e, &content);
+            let info = media::FileInfo { name: &e.name, path: &e.path, size: e.size as u64, modified: e.modified_iso() };
+            let (ty, mut props) = media::classify(&info, &content);
             props.push((String::from("source"), alloc::format!("media:{serial}")));
             match counts.iter_mut().find(|(t, _)| *t == ty) {
                 Some((_, n)) => *n += 1,
@@ -129,7 +129,7 @@ fn import(
         let _ = rt::send(events, &m, &[]);
     }
     counts.sort_by(|a, b| b.1.cmp(&a.1));
-    let summary: Vec<String> = counts.iter().map(|(t, n)| alloc::format!("{n} {}", classify::plural(t, *n))).collect();
+    let summary: Vec<String> = counts.iter().map(|(t, n)| alloc::format!("{n} {}", media::plural(t, *n))).collect();
     let summary = summary.join(", ");
     println!(
         "mediad: imported {done} files ({} KiB) in {} ms: {summary}",

@@ -116,6 +116,10 @@ pub mod ui {
     pub const SET_SEAL: u8 = 0x14; // TEXT (grants), STATUS
     pub const SET_CARD: u8 = 0x15; // INDEX, TITLE, then KEY/VALUE pairs
     pub const SET_LAST_TEXT: u8 = 0x16; // TEXT (replaces the last message)
+    /// The Seal timeline: TEXT/FLAG(undone) pairs, oldest first; CURSOR = selected.
+    pub const SET_TIMELINE: u8 = 0x17;
+    /// Removes every message (the conversation is a short control channel).
+    pub const CLEAR_MESSAGES: u8 = 0x18;
 
     pub const TEXT: u8 = 1;
     pub const CURSOR: u8 = 2;
@@ -127,6 +131,10 @@ pub mod ui {
     pub const TITLE: u8 = 8;
     pub const KEY: u8 = 9;
     pub const VALUE: u8 = 10;
+    /// SET_CARD as a table: COLUMN names, then CELLs row by row, then FOOTER.
+    pub const COLUMN: u8 = 11;
+    pub const CELL: u8 = 12;
+    pub const FOOTER: u8 = 13;
 
     pub const SPEAKER_YOU: u8 = 0;
     pub const SPEAKER_CLAUDE: u8 = 1;

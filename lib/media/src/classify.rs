@@ -1,32 +1,34 @@
-//! Local, deterministic typing of imported files. (Claude-written enrichment
-//! comes on top of this later; this works offline and costs nothing.)
+//! Import heuristics v1: local, deterministic typing of imported files. It
+//! works offline and costs nothing; it is the floor the benchmark measures
+//! the other import strategies against.
 
+use crate::FileInfo;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-fn ext(name: &str) -> String {
+pub(crate) fn ext(name: &str) -> String {
     name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default()
 }
 
-fn stem(name: &str) -> &str {
+pub(crate) fn stem(name: &str) -> &str {
     name.rsplit_once('.').map_or(name, |(s, _)| s)
 }
 
 /// Value of a "Key: value" line, case-insensitive key.
-fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.lines().find_map(|l| {
         let (k, v) = l.split_once(':')?;
         k.trim().eq_ignore_ascii_case(key).then(|| v.trim())
     })
 }
 
-fn is_iso_date(s: &str) -> bool {
+pub(crate) fn is_iso_date(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 10 && b[4] == b'-' && b[7] == b'-' && b[..4].iter().chain(&b[5..7]).chain(&b[8..10]).all(u8::is_ascii_digit)
 }
 
 /// (width, height) from a PNG IHDR or a JPEG SOF marker.
-fn image_size(d: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn image_size(d: &[u8]) -> Option<(u32, u32)> {
     if d.len() >= 24 && d.starts_with(&[0x89, b'P', b'N', b'G']) {
         let w = u32::from_be_bytes(d[16..20].try_into().ok()?);
         let h = u32::from_be_bytes(d[20..24].try_into().ok()?);
@@ -60,16 +62,16 @@ pub fn plural(ty: &str, n: usize) -> String {
 }
 
 /// Object type and properties for an imported file.
-pub fn classify(e: &fat::Entry, content: &[u8]) -> (&'static str, Vec<(String, String)>) {
-    let name = e.name.as_str();
+pub fn classify(e: &FileInfo, content: &[u8]) -> (&'static str, Vec<(String, String)>) {
+    let name = e.name;
     let mut props: Vec<(String, String)> = Vec::new();
     let mut p = |k: &str, v: &str| props.push((k.to_string(), v.to_string()));
     p("title", stem(name));
     p("filename", name);
-    p("path", &e.path);
+    p("path", e.path);
     p("size", &alloc::format!("{}", e.size));
-    if let Some(m) = e.modified_iso() {
-        p("modified", &m);
+    if let Some(m) = &e.modified {
+        p("modified", m);
     }
     let text = core::str::from_utf8(content).ok();
     let ty = match ext(name).as_str() {
@@ -78,7 +80,7 @@ pub fn classify(e: &fat::Entry, content: &[u8]) -> (&'static str, Vec<(String, S
                 p("width", &alloc::format!("{w}"));
                 p("height", &alloc::format!("{h}"));
             }
-            if let Some(m) = e.modified_iso() {
+            if let Some(m) = &e.modified {
                 p("taken", &m[..10]);
             }
             "photo"

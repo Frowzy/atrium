@@ -1,0 +1,121 @@
+//! The broker's policy core: delegations, mediation and the effects journal.
+//!
+//! Authority comes from the person's intent, not from whichever process asks:
+//! a delegation is a narrowed, expiring grant derived from an intent, and
+//! every changeset is checked against it before anything changes. Every
+//! effect lands in the journal, which is both the audit trail (the old
+//! "Ledger") and the undo timeline shown in the Seal.
+
+use crate::change::Changeset;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    Read,
+    /// Local and reversible by cause: the only class M1 can produce.
+    Local,
+    /// Leaves the machine (e-mail, upload): not undoable. M2+.
+    External,
+    Financial,
+}
+
+#[derive(Clone, Debug)]
+pub struct Delegation {
+    pub intent: String,
+    /// Object types it may touch; empty means any.
+    pub types: Vec<String>,
+    /// Keys it may set; empty means any.
+    pub keys: Vec<String>,
+    pub create: bool,
+    pub delete: bool,
+    /// Above this many objects the person is asked.
+    pub max_objects: usize,
+    /// Unix seconds; 0 means "until the workstream ends".
+    pub expires: u64,
+}
+
+impl Delegation {
+    /// What the person's own request in a workstream grants by default:
+    /// local, reversible edits of modest size.
+    pub fn workstream(intent: &str) -> Self {
+        Delegation { intent: intent.into(), types: Vec::new(), keys: Vec::new(), create: true, delete: false, max_objects: 100, expires: 0 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Decision {
+    Auto,
+    /// Needs the person's approval in the Seal, with the reason shown.
+    Ask(String),
+    Deny(String),
+}
+
+/// Decides what happens to a proposed changeset. `tainted` means the agent
+/// read external content (web, e-mail, imported text) in this turn.
+pub fn mediate(cs: &Changeset, types: &[&str], d: &Delegation, tainted: bool, now: u64) -> Decision {
+    if d.expires != 0 && now > d.expires {
+        return Decision::Deny(format!("the delegation for “{}” has expired", d.intent));
+    }
+    if let Some(t) = types.iter().find(|t| !d.types.is_empty() && !d.types.iter().any(|a| a == *t)) {
+        return Decision::Deny(format!("“{}” does not cover {t} objects", d.intent));
+    }
+    if let Some(k) = cs.keys().into_iter().find(|k| !d.keys.is_empty() && !d.keys.iter().any(|a| a == k)) {
+        return Decision::Deny(format!("“{}” does not allow setting {k}", d.intent));
+    }
+    if cs.creates() > 0 && !d.create {
+        return Decision::Deny(String::from("this delegation may not create objects"));
+    }
+    if cs.ops.is_empty() {
+        return Decision::Deny(String::from("the change matches no objects"));
+    }
+    if cs.deletes() > 0 && !d.delete {
+        return Decision::Ask(format!("deletes {} object{}", cs.deletes(), if cs.deletes() == 1 { "" } else { "s" }));
+    }
+    if cs.objects() > d.max_objects {
+        return Decision::Ask(format!("changes {} objects", cs.objects()));
+    }
+    if tainted {
+        return Decision::Ask(String::from("proposed after reading external content"));
+    }
+    Decision::Auto
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub cause: String,
+    pub intent: String,
+    /// "person", "claude", "reflex", "import"…
+    pub agent: String,
+    pub summary: String,
+    pub class: Class,
+    pub objects: usize,
+    pub decision: String,
+    pub time: u64,
+    /// Set when a later undo reversed this entry.
+    pub undone_by: Option<String>,
+}
+
+#[derive(Default, Debug)]
+pub struct Journal {
+    pub entries: Vec<Entry>,
+}
+
+impl Journal {
+    pub fn push(&mut self, e: Entry) {
+        self.entries.push(e);
+    }
+    /// The most recent effect that can still be undone.
+    pub fn last_undoable(&self) -> Option<&Entry> {
+        self.entries.iter().rev().find(|e| e.undone_by.is_none() && e.class == Class::Local)
+    }
+    pub fn find(&self, cause: &str) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.cause == cause)
+    }
+    pub fn mark_undone(&mut self, cause: &str, by: &str) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.cause == cause) {
+            e.undone_by = Some(by.into());
+        }
+    }
+}

@@ -12,6 +12,7 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "rt",
+ "shell",
  "tls",
  "web",
  "x509",
@@ -84,10 +85,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "media"
+version = "0.1.0"
+dependencies = [
+ "web",
+]
+
+[[package]]
 name = "mediad"
 version = "0.1.0"
 dependencies = [
  "fat",
+ "media",
  "rt",
  "virtio",
 ]
@@ -115,6 +124,14 @@ version = "0.1.0"
 dependencies = [
  "heap",
  "proto",
+]
+
+[[package]]
+name = "shell"
+version = "0.1.0"
+dependencies = [
+ "vault",
+ "web",
 ]
 
 [[package]]
@@ -175,4 +192,9 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "gfx",
+ "media",
+ "shell",
+ "ui",
+ "vault",
+ "web",
 ]

@@ -155,9 +155,20 @@ fn versions_and_revert_by_cause() {
     // A later edit by someone else turns the old cause into a conflict.
     let mut later = receipt(2, "turn3");
     later.id = Some(b);
+    later.props[0].1 = "Receipt 2 (edited)".into();
     v.put(later).unwrap();
     let r = v.revert("turn1", "user", "undo:turn1", 60).unwrap();
     assert_eq!(r.conflicts, 2); // a (changed by redo) and b (changed by turn3)
+
+    // A later change that was itself undone leaves nothing to conflict with.
+    let d = v.put(receipt(4, "turn4")).unwrap().0;
+    let mut del = receipt(4, "turn5");
+    del.id = Some(d);
+    del.deleted = true;
+    v.put(del).unwrap();
+    v.revert("turn5", "user", "undo:turn5", 70).unwrap();
+    assert_eq!(v.revert("turn4", "user", "undo:turn4", 71).unwrap(), RevertReport { reverted: 1, conflicts: 0 });
+    assert!(v.latest(d).unwrap().deleted);
 }
 
 #[test]

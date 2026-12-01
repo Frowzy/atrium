@@ -148,8 +148,10 @@ fn apply(model: &mut Model, data: &[u8]) {
         }
         msg::SET_CARD => {
             let index = r.u32(msg::INDEX).unwrap_or(0) as usize;
-            let mut card = Card { title: r.string(msg::TITLE), rows: Vec::new() };
+            let mut card = Card { title: r.string(msg::TITLE), ..Default::default() };
             let mut key = None;
+            let mut table = ui::Table::default();
+            let mut cells = Vec::new();
             for (tag, v) in r.fields() {
                 let s = String::from_utf8_lossy(v).into_owned();
                 match tag {
@@ -159,10 +161,17 @@ fn apply(model: &mut Model, data: &[u8]) {
                             card.rows.push((k, s));
                         }
                     }
+                    msg::COLUMN => table.cols.push(s),
+                    msg::CELL => cells.push(s),
+                    msg::FOOTER => table.footer = Some(s),
                     _ => {}
                 }
             }
-            if card.rows.is_empty() && card.title.is_empty() {
+            if !table.cols.is_empty() {
+                table.rows = cells.chunks(table.cols.len()).map(<[String]>::to_vec).collect();
+                card.table = Some(table);
+            }
+            if card.rows.is_empty() && card.table.is_none() && card.title.is_empty() {
                 if index < model.cards.len() {
                     model.cards.remove(index);
                 }
@@ -172,6 +181,22 @@ fn apply(model: &mut Model, data: &[u8]) {
                 model.cards.push(card);
             }
         }
+        msg::SET_TIMELINE => {
+            model.timeline.clear();
+            for (tag, v) in r.fields() {
+                match tag {
+                    msg::TEXT => model.timeline.push(ui::Mark { label: String::from_utf8_lossy(v).into_owned(), undone: false }),
+                    msg::FLAG => {
+                        if let Some(m) = model.timeline.last_mut() {
+                            m.undone = v.first().copied().unwrap_or(0) != 0;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            model.cursor_mark = r.u32(msg::CURSOR).map(|c| c as usize);
+        }
+        msg::CLEAR_MESSAGES => model.messages.clear(),
         _ => {}
     }
 }

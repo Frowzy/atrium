@@ -496,10 +496,11 @@ impl<D: BlockDevice> Vault<D> {
         let ids: Vec<u64> = self.objects.iter().filter(|(_, v)| v.iter().any(|m| m.cause == cause)).map(|(id, _)| *id).collect();
         for id in ids {
             let versions = &self.objects[&id];
-            if versions.last().is_none_or(|m| m.cause != cause) {
+            if versions.last().is_none_or(|m| m.cause != cause) && !self.unchanged_since(id, cause)? {
                 report.conflicts += 1;
                 continue;
             }
+            let versions = &self.objects[&id];
             let first = versions.iter().position(|m| m.cause == cause).unwrap();
             let change = if first == 0 {
                 let latest = versions.last().unwrap();
@@ -532,6 +533,20 @@ impl<D: BlockDevice> Vault<D> {
         }
         self.commit()?;
         Ok(report)
+    }
+
+    /// True if the object's current state equals the state `cause` left it
+    /// in: later changes cancelled out (e.g. a delete that was undone), so
+    /// reverting `cause` clobbers nobody's work.
+    fn unchanged_since(&mut self, id: u64, cause: &str) -> Result<bool, Error> {
+        let versions = &self.objects[&id];
+        let at = versions.iter().rposition(|m| m.cause == cause).unwrap();
+        let (then, now) = (&versions[at], versions.last().unwrap());
+        if then.ty != now.ty || then.props != now.props || then.deleted != now.deleted || then.content_len != now.content_len {
+            return Ok(false);
+        }
+        let (then_v, now_v) = (then.version, now.version);
+        Ok(self.get(id, Some(then_v))?.1 == self.get(id, Some(now_v))?.1)
     }
 
     pub fn stats(&self) -> Stats {

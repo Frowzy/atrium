@@ -10,6 +10,7 @@ crypto = { path = "../../lib/crypto" }
 x509 = { path = "../../lib/x509" }
 tls = { path = "../../lib/tls" }
 web = { path = "../../lib/web" }
+shell = { path = "../../lib/shell" }
 
 [[bin]]
 name = "conductor"

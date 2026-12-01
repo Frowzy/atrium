@@ -158,6 +158,7 @@ fn draw_boot_frame(info: &BootInfo, acpi: &acpi::Acpi, now: time::DateTime, load
                 ("Firmware".to_string(), info.firmware_vendor().to_string()),
                 ("Boot".to_string(), format!("Ignition {loader_ms} ms · Keel {keel_ms} ms")),
             ],
+            table: None,
         }],
         prompt: String::new(),
         cursor: 0,
@@ -166,6 +167,8 @@ fn draw_boot_frame(info: &BootInfo, acpi: &acpi::Acpi, now: time::DateTime, load
         seal_grants: "Claude may: nothing yet · network: offline".to_string(),
         seal_status: "0 tasks".to_string(),
         streaming: false,
+        timeline: vec![],
+        cursor_mark: None,
     };
     ui::render(&model, &mut fonts, &mut display.surface());
     display.present();

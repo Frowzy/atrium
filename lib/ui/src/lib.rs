@@ -40,11 +40,26 @@ pub struct Message {
     pub text: String,
 }
 
-/// A Surface placed on the canvas. M0 only has key/value cards.
+/// A Surface placed on the canvas: key/value rows, or a table.
 #[derive(Clone, Debug, Default)]
 pub struct Card {
     pub title: String,
     pub rows: Vec<(String, String)>,
+    pub table: Option<Table>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Table {
+    pub cols: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub footer: Option<String>,
+}
+
+/// One effect in the Seal's undo timeline.
+#[derive(Clone, Debug, Default)]
+pub struct Mark {
+    pub label: String,
+    pub undone: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -65,6 +80,10 @@ pub struct Model {
     pub seal_status: String,
     /// True while Claude is streaming an answer (shows a live marker).
     pub streaming: bool,
+    /// The Seal's timeline of effects, oldest first; `cursor` is the one
+    /// being inspected (scrubbing), if any.
+    pub timeline: Vec<Mark>,
+    pub cursor_mark: Option<usize>,
 }
 
 pub struct Fonts {
@@ -189,9 +208,10 @@ fn draw_canvas(model: &Model, fonts: &mut Fonts, s: &mut Surface, l: &Layout) {
     let max_cols = ((l.canvas.w - label_cols * adv) / adv).clamp(20, 96) as usize;
     let line_h = u * 13 / 10;
 
-    // Cards go at the bottom of the canvas; messages fill the space above.
-    let card_h = card_block_height(model, fonts, l);
-    let msg_area = Rect::new(l.canvas.x, l.canvas.y, l.canvas.w, l.canvas.h - card_h);
+    // State first: cards (the work) take the top of the canvas; the
+    // conversation is a short control channel underneath.
+    let card_h = card_block_height(model, fonts, l).min(l.canvas.h * 3 / 4);
+    let msg_area = Rect::new(l.canvas.x, l.canvas.y + card_h, l.canvas.w, l.canvas.h - card_h);
 
     // Lay out every message, then keep only the lines that fit (newest last).
     let mut lines: Vec<(Option<Speaker>, String, Speaker)> = Vec::new();
@@ -208,7 +228,7 @@ fn draw_canvas(model: &Model, fonts: &mut Fonts, s: &mut Surface, l: &Layout) {
     }
     let fit = (msg_area.h / line_h).max(1) as usize;
     let skip = lines.len().saturating_sub(fit);
-    let mut y = msg_area.y;
+    let mut y = msg_area.y + if card_h > 0 { u / 2 } else { 0 };
     s.set_clip(msg_area);
     for (label, text, speaker) in lines.into_iter().skip(skip) {
         if let Some(sp) = label {
@@ -225,39 +245,105 @@ fn draw_canvas(model: &Model, fonts: &mut Fonts, s: &mut Surface, l: &Layout) {
     }
     s.reset_clip();
 
-    // Cards, side by side.
+    // Cards, side by side; a table card gets the room it needs.
     if model.cards.is_empty() {
         return;
     }
     let gap = u;
-    let n = model.cards.len() as i32;
-    let card_w = ((l.canvas.w - label_cols * adv - (n - 1) * gap) / n).min(fonts.body.advance() * 52);
-    let mut x = text_x;
-    let y = l.canvas.bottom() - card_h + u / 2;
-    for card in &model.cards {
-        let h = card_height(card, fonts, l);
-        let r = Rect::new(x, y, card_w, h);
+    let avail = l.canvas.w;
+    let natural: Vec<i32> = model.cards.iter().map(|c| card_width(c, fonts, u)).collect();
+    let total: i32 = natural.iter().sum::<i32>() + gap * (natural.len() as i32 - 1);
+    let mut x = l.canvas.x;
+    let top = l.canvas.y;
+    s.set_clip(Rect::new(l.canvas.x, top, l.canvas.w, card_h));
+    for (card, nat) in model.cards.iter().zip(natural) {
+        let w = if total > avail { (nat * (avail - gap * (model.cards.len() as i32 - 1)) / total).max(u * 6) } else { nat };
+        let h = card_height(card, fonts, l).min(card_h - u / 2);
+        let r = Rect::new(x, top, w, h);
         s.fill_round_rect(r, u / 2, theme::CARD);
         s.stroke_round_rect(r, u / 2, 1, theme::RULE);
         let mut ty = r.y + u / 2;
         fonts.small_bold.draw_text(s, r.x + u, ty, &card.title, theme::ACCENT);
         ty += fonts.small.cell_height() * 3 / 2;
-        let key_w = card.rows.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0) as i32 + 2;
-        for (k, v) in &card.rows {
-            fonts.small.draw_text(s, r.x + u, ty, k, theme::INK_SOFT);
-            let vx = r.x + u + key_w * fonts.small.advance();
-            let cols = ((r.right() - u - vx) / fonts.small.advance()).max(4) as usize;
-            let shown: String = v.chars().take(cols).collect();
-            fonts.small.draw_text(s, vx, ty, &shown, theme::INK);
-            ty += fonts.small.cell_height() * 5 / 4;
+        let sh = fonts.small.cell_height() * 5 / 4;
+        if let Some(t) = &card.table {
+            draw_table(t, fonts, s, r, ty, u, sh);
+        } else {
+            let key_w = card.rows.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0) as i32 + 2;
+            for (k, v) in &card.rows {
+                fonts.small.draw_text(s, r.x + u, ty, k, theme::INK_SOFT);
+                let vx = r.x + u + key_w * fonts.small.advance();
+                let cols = ((r.right() - u - vx) / fonts.small.advance()).max(4) as usize;
+                let shown: String = v.chars().take(cols).collect();
+                fonts.small.draw_text(s, vx, ty, &shown, theme::INK);
+                ty += sh;
+            }
         }
-        x += card_w + gap;
+        x += w + gap;
+    }
+    s.reset_clip();
+}
+
+fn col_widths(t: &Table) -> Vec<usize> {
+    t.cols
+        .iter()
+        .enumerate()
+        .map(|(i, c)| t.rows.iter().map(|r| r.get(i).map_or(0, |v| v.chars().count())).max().unwrap_or(0).max(c.chars().count()).min(28))
+        .collect()
+}
+
+fn card_width(card: &Card, fonts: &Fonts, u: i32) -> i32 {
+    let adv = fonts.small.advance();
+    let chars = match &card.table {
+        Some(t) => col_widths(t).iter().map(|w| w + 2).sum::<usize>(),
+        None => {
+            card.rows.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0) + 2 + card.rows.iter().map(|(_, v)| v.chars().count()).max().unwrap_or(8)
+        }
+    }
+    .max(card.title.chars().count());
+    chars as i32 * adv + 2 * u
+}
+
+fn draw_table(t: &Table, fonts: &mut Fonts, s: &mut Surface, r: Rect, mut ty: i32, u: i32, sh: i32) {
+    let adv = fonts.small.advance();
+    let widths = col_widths(t);
+    let draw_row = |fonts: &mut Fonts, s: &mut Surface, cells: &[String], ty: i32, bold: bool| {
+        let mut x = r.x + u;
+        for (i, w) in widths.iter().enumerate() {
+            let v: String = cells.get(i).map_or(String::new(), |c| c.chars().take(*w).collect());
+            let f = if bold { &mut fonts.small_bold } else { &mut fonts.small };
+            // Numbers line up on the right.
+            let numeric = !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-');
+            let dx = if numeric { (*w - v.chars().count()) as i32 * adv } else { 0 };
+            f.draw_text(s, x + dx, ty, &v, if bold { theme::INK_SOFT } else { theme::INK });
+            x += (*w as i32 + 2) * adv;
+        }
+    };
+    draw_row(fonts, s, &t.cols, ty, true);
+    ty += sh;
+    s.fill_rect(Rect::new(r.x + u, ty - sh / 6, r.w - 2 * u, 1), theme::RULE);
+    let room = ((r.bottom() - ty - sh * if t.footer.is_some() { 2 } else { 1 }) / sh).max(1) as usize;
+    let shown = if t.rows.len() > room { room - 1 } else { t.rows.len() };
+    for row in t.rows.iter().take(shown) {
+        draw_row(fonts, s, row, ty, false);
+        ty += sh;
+    }
+    if shown < t.rows.len() {
+        fonts.small.draw_text(s, r.x + u, ty, &alloc::format!("… {} more", t.rows.len() - shown), theme::INK_SOFT);
+        ty += sh;
+    }
+    if let Some(f) = &t.footer {
+        fonts.small_bold.draw_text(s, r.x + u, ty, f, theme::INK);
     }
 }
 
 fn card_height(card: &Card, fonts: &Fonts, l: &Layout) -> i32 {
     let sh = fonts.small.cell_height();
-    l.unit + sh * 3 / 2 + card.rows.len() as i32 * sh * 5 / 4
+    let lines = match &card.table {
+        Some(t) => t.rows.len() as i32 + 1 + t.footer.is_some() as i32,
+        None => card.rows.len() as i32,
+    };
+    l.unit + sh * 3 / 2 + lines * sh * 5 / 4
 }
 
 fn card_block_height(model: &Model, fonts: &Fonts, l: &Layout) -> i32 {
@@ -299,14 +385,48 @@ fn draw_seal(model: &Model, fonts: &mut Fonts, s: &mut Surface, l: &Layout) {
     let r = l.seal;
     s.fill_rect(r, theme::SEAL_BG);
     let sh = fonts.small.cell_height();
+    let adv = fonts.small.advance();
     let ty = r.y + (r.h - sh) / 2;
     let x = l.canvas.x;
     fonts.small_bold.draw_text(s, x, ty, "◆ SEAL", theme::SEAL_ACCENT);
-    let gx = x + 8 * fonts.small.advance();
-    fonts.small.draw_text(s, gx, ty, &model.seal_grants, theme::SEAL_INK);
+    let gx = x + 8 * adv;
+    // Right side: the effects timeline (newest last), then status and undo.
     let right = alloc::format!("{}   [undo]", model.seal_status);
     let rw = fonts.small.text_width(&right);
-    fonts.small.draw_text(s, l.canvas.right() - rw, ty, &right, theme::SEAL_SOFT);
+    let mut rx = l.canvas.right() - rw;
+    fonts.small.draw_text(s, rx, ty, &right, theme::SEAL_SOFT);
+    let first = model.timeline.len().saturating_sub(6);
+    for (i, m) in model.timeline.iter().enumerate().skip(first).rev() {
+        let selected = model.cursor_mark == Some(i);
+        let max = if selected { 40 } else { 16 };
+        let mut label: String = m.label.chars().take(max).collect();
+        if m.label.chars().count() > max {
+            label.push('…');
+        }
+        let text = alloc::format!("{} {label}", if m.undone { '←' } else { '•' });
+        let w = fonts.small.text_width(&text) + 2 * adv;
+        if rx - w < gx + 30 * adv {
+            break;
+        }
+        rx -= w;
+        let color = if selected {
+            theme::SEAL_ACCENT
+        } else if m.undone {
+            theme::SEAL_SOFT
+        } else {
+            theme::SEAL_INK
+        };
+        if selected {
+            s.fill_round_rect(Rect::new(rx - adv / 2, r.y + r.h / 6, w - adv, r.h * 2 / 3), r.h / 4, gfx::Rgb(0x3A332D));
+        }
+        fonts.small.draw_text(s, rx, ty, &text, color);
+        if m.undone {
+            s.fill_rect(Rect::new(rx + 2 * adv, ty + sh / 2, fonts.small.text_width(&label), 1), theme::SEAL_SOFT);
+        }
+    }
+    s.set_clip(Rect::new(gx, r.y, (rx - gx - 2 * adv).max(0), r.h));
+    fonts.small.draw_text(s, gx, ty, &model.seal_grants, theme::SEAL_INK);
+    s.reset_clip();
 }
 
 #[cfg(test)]

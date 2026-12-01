@@ -16,7 +16,7 @@ fn main() {
             Message { speaker: Speaker::You, text: "what can you do yet?".into() },
             Message { speaker: Speaker::Claude, text: "Not much — Keel just booted. Next come a kernel core, a network stack and TLS, and then we can really talk.".into() },
         ],
-        cards: vec![Card { title: "Keel".into(), rows: vec![("CPUs".into(), "4".into()), ("Memory".into(), "2,047 MiB".into()), ("Display".into(), "1280×800".into())] }],
+        cards: vec![Card { title: "Keel".into(), rows: vec![("CPUs".into(), "4".into()), ("Memory".into(), "2,047 MiB".into()), ("Display".into(), "1280×800".into())], ..Default::default() }],
         prompt: "hello".into(),
         cursor: 5,
         prompt_focused: true,
@@ -24,6 +24,7 @@ fn main() {
         seal_grants: "Claude may: nothing yet · network: offline".into(),
         seal_status: "0 tasks".into(),
         streaming: true,
+        ..Default::default()
     };
     render(&model, &mut fonts, &mut s);
     std::fs::write(&out, gfx::png::encode_rgb(w, h, &buf, w)).unwrap();

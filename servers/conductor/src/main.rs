@@ -10,6 +10,7 @@ mod claude;
 mod https;
 mod netclient;
 mod prompt;
+mod store;
 mod ui;
 
 use alloc::format;
@@ -41,6 +42,13 @@ struct Conductor {
     medium: Option<(String, u64, u64)>,
     /// Background work shown in the Seal strip, e.g. an import in progress.
     task: Option<String>,
+    /// The shell core (same code as the host simulator): canvas, journal, Reflex.
+    shell: shell::Shell,
+    /// What the person said this turn, and the programs Claude ran for it.
+    said: String,
+    programs: Vec<String>,
+    last: Option<shell::Outcome>,
+    cards: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,8 +107,14 @@ fn main(mut boot: Bootstrap) {
         media: boot.take("media"),
         medium: None,
         task: None,
+        shell: shell::Shell::new("Spark"),
+        said: String::new(),
+        programs: Vec::new(),
+        last: None,
+        cards: 2,
     };
     c.restore_conversation();
+    c.refresh_context();
     c.ui.prompt(&c.prompt);
     c.update_seal();
     println!("conductor: ready");
@@ -143,6 +157,19 @@ fn main(mut boot: Bootstrap) {
             }
         }
     }
+}
+
+/// Today's date, "YYYY-MM-DD", from the RTC.
+fn today() -> String {
+    let days = (rt::unix_time() / 86_400) as i64 + 719_468;
+    let era = days.div_euclid(146_097);
+    let doe = days - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + (m <= 2) as i64)
 }
 
 /// The displayable text of an API message.
@@ -195,9 +222,16 @@ impl Conductor {
             else {
                 continue;
             };
-            let who = if m.str("role") == Some("user") { Speaker::You } else { Speaker::Claude };
-            self.ui.add(who, &message_text(&m));
             history.push(m);
+        }
+        // The canvas shows state; the conversation is a short control
+        // channel, so only the last exchange comes back on screen.
+        for m in history.iter().rev().take(2).rev() {
+            let who = if m.str("role") == Some("user") { Speaker::You } else { Speaker::Claude };
+            let text = message_text(m);
+            if !text.is_empty() {
+                self.ui.add(who, &text);
+            }
         }
         self.turn = (history.len() / 2) as u32;
         println!("conductor: restored {} messages ({} turns) from the Vault", history.len(), self.turn);
@@ -230,11 +264,20 @@ impl Conductor {
             (Some(_), None) => String::from("network: connecting…"),
             (Some(_), Some(addr)) => format!("network: {addr}"),
         };
-        let grants = format!("Claude may: read this conversation · {network} · {}", self.link_status);
+        let d = &self.shell.delegation;
+        let grants = format!(
+            "Claude may: read the Vault · change ≤{} things{} · {network} · {}",
+            d.max_objects,
+            if d.delete { "" } else { ", no deletes" },
+            self.link_status
+        );
         let status = match (&self.task, self.claude.busy()) {
             (Some(t), _) => t.clone(),
             (None, true) => String::from("1 request ⟳"),
-            (None, false) => String::from("0 tasks"),
+            (None, false) => match self.shell.pending() {
+                Some((what, _)) => format!("approve? {what}"),
+                None => String::from("0 tasks"),
+            },
         };
         self.ui.seal(&grants, &status);
     }
@@ -247,7 +290,7 @@ impl Conductor {
             (String::from("Versions"), format!("{versions}")),
             (String::from("Disk"), format!("{} KiB of {} MiB", used / 1024, capacity >> 20)),
         ];
-        self.ui.card(1, "Vault", &rows);
+        self.ui.card(self.shell.canvas.len().clamp(1, 2) as u32, "Vault", &rows);
     }
 
     fn on_media(&mut self, data: &[u8]) {
@@ -280,8 +323,12 @@ impl Conductor {
                     Some(e) => self.ui.add(Speaker::System, &format!("Import stopped: {e}")),
                     None => {
                         let (done, summary) = (r.u64(m::DONE).unwrap_or(0), r.string(m::SUMMARY));
-                        println!("conductor: imported {done} files ({summary}) as {}", r.string(m::CAUSE));
+                        let cause = r.string(m::CAUSE);
+                        println!("conductor: imported {done} files ({summary}) as {cause}");
                         self.ui.add(Speaker::System, &format!("Imported {done} files into the Vault: {summary}."));
+                        self.shell.record(&cause, "person", &format!("import {done} files"), done as usize, rt::unix_time());
+                        self.ui.timeline(&self.shell.journal.entries);
+                        self.refresh_context();
                     }
                 }
                 self.show_vault_card();
@@ -291,11 +338,12 @@ impl Conductor {
         }
     }
 
-    /// Local intents answered without Claude (the seed of Reflex).
+    /// Requests answered on the machine, without Claude (Reflex).
     fn local_intent(&mut self, text: &str) -> bool {
-        let t = text.trim().trim_start_matches('/').to_lowercase();
-        if t == "import" || t == "import the files" || t == "import these files" {
-            match (self.media, &self.medium) {
+        use shell::reflex::Local;
+        let Some(local) = self.shell.reflex.lookup(text) else { return false };
+        match local {
+            Local::Import => match (self.media, &self.medium) {
                 (Some(ch), Some((label, files, _))) => {
                     let cause = format!("import/{}/{}", label, rt::unix_time());
                     let msg = rt::proto::Writer::new(rt::proto::media::IMPORT)
@@ -308,10 +356,103 @@ impl Conductor {
                     self.update_seal();
                 }
                 _ => self.ui.add(Speaker::System, "There is no drive attached to import from."),
+            },
+            Local::Undo | Local::Approve | Local::Reject | Local::Program(_) => {
+                let Some(v) = self.vault.as_mut() else { return false };
+                let mut st = store::VaultStore(v);
+                let now = rt::unix_time();
+                let out = match local {
+                    Local::Undo => self.shell.undo(&mut st, None, now),
+                    Local::Approve => self.shell.approve(&mut st, now),
+                    Local::Program(p) => self.shell.run(&mut st, &p, "reflex", None, false, now),
+                    _ => match self.shell.reject() {
+                        Some(what) => shell::Outcome::Denied(format!("you declined: {what}")),
+                        None => shell::Outcome::Error(String::from("nothing is waiting for approval")),
+                    },
+                };
+                self.ui.add(Speaker::System, &out.for_model());
+                self.last = Some(out);
+                self.finish_turn();
             }
-            return true;
         }
-        false
+        true
+    }
+
+    /// Gives Claude the current schema and the two Vault tools.
+    fn refresh_context(&mut self) {
+        let Some(v) = self.vault.as_mut() else { return };
+        let rows = shell::Store::rows(&mut store::VaultStore(v), None).unwrap_or_default();
+        let schema = shell::tools::schema(&rows);
+        self.claude.set_context(shell::tools::system_prompt(&schema, &today()), Some(shell::tools::tool_defs()));
+    }
+
+    /// Puts the canvas (newest views first, then the Vault card) and the
+    /// Seal timeline on screen.
+    fn show_canvas(&mut self) {
+        let views: Vec<shell::view::View> = self.shell.canvas.iter().take(2).cloned().collect();
+        for (i, v) in views.iter().enumerate() {
+            self.ui.view(i as u32, v);
+        }
+        self.show_vault_card();
+        let used = views.len().max(1) as u32 + 1;
+        while self.cards > used {
+            self.cards -= 1;
+            self.ui.remove_card(self.cards);
+        }
+        self.cards = used;
+        self.ui.timeline(&self.shell.journal.entries);
+    }
+
+    /// Ends a turn: canvas, Seal, Reflex learning and the benchmark marker.
+    fn finish_turn(&mut self) {
+        if let [only] = self.programs.as_slice() {
+            if matches!(self.last, Some(shell::Outcome::Shown(_))) {
+                self.shell.reflex.learn(&self.said, only);
+            }
+        }
+        self.show_canvas();
+        let line = match (&self.last, self.vault.as_mut()) {
+            (Some(out), Some(v)) => {
+                let rows = shell::Store::rows(&mut store::VaultStore(v), None).unwrap_or_default();
+                shell::result_line(out, &rows)
+            }
+            _ => String::from("text"),
+        };
+        println!("bench: result {line}");
+        self.programs.clear();
+        self.last = None;
+        self.update_seal();
+    }
+
+    /// Runs the tools Claude asked for and sends the results back.
+    fn run_tools(&mut self, assistant: &web::json::Value) -> Vec<web::json::Value> {
+        use web::json::Value;
+        let Some(Value::Array(blocks)) = assistant.get("content") else { return Vec::new() };
+        let mut results = Vec::new();
+        for b in blocks.iter().filter(|b| b.str("type") == Some("tool_use")) {
+            let (id, name) = (b.str("id").unwrap_or(""), b.str("name").unwrap_or(""));
+            let input = b.get("input").cloned().unwrap_or(Value::Null);
+            let out = match self.vault.as_mut() {
+                Some(v) => shell::tools::run(&mut self.shell, &mut store::VaultStore(v), name, &input, rt::unix_time()),
+                None => shell::Outcome::Error(String::from("there is no Vault")),
+            };
+            if let Some(p) = input.str("program") {
+                self.programs.push(String::from(p));
+                println!("conductor: {name}: {p}");
+            }
+            let mut r = alloc::vec![
+                ("type", "tool_result".into()),
+                ("tool_use_id", id.into()),
+                ("content", out.for_model().as_str().into()),
+            ];
+            if out.is_error() {
+                r.push(("is_error", Value::Bool(true)));
+            }
+            results.push(Value::obj(r));
+            self.last = Some(out);
+        }
+        self.show_canvas();
+        results
     }
 
     fn on_net(&mut self, ev: netclient::NetEvent) {
@@ -340,6 +481,15 @@ impl Conductor {
                 ClaudeEvent::Done { stop_reason, output_tokens, text, user, assistant } => {
                     self.ui.streaming(false);
                     self.save_turn(&user, &assistant, &text);
+                    if stop_reason == "tool_use" {
+                        let results = self.run_tools(&assistant);
+                        if let Some(net) = self.net.as_mut() {
+                            self.ui.add(Speaker::Claude, "");
+                            self.ui.streaming(true);
+                            self.claude.continue_with(net, results);
+                        }
+                        continue;
+                    }
                     if stop_reason == "refusal" {
                         self.ui.add(Speaker::System, "Claude declined this request.");
                     }
@@ -348,13 +498,14 @@ impl Conductor {
                         "conductor: claude replied ({output_tokens} tokens, {stop_reason}, {} ms): {preview}",
                         (rt::now_us() - self.asked_at) / 1000
                     );
-                    self.update_seal();
+                    self.finish_turn();
                 }
                 ClaudeEvent::Error(msg) => {
                     println!("conductor: claude error: {msg}");
                     self.ui.streaming(false);
                     self.ui.set_last(&format!("(no answer — {msg})"));
-                    self.update_seal();
+                    self.last = Some(shell::Outcome::Error(msg));
+                    self.finish_turn();
                 }
             }
         }
@@ -401,7 +552,11 @@ impl Conductor {
             return;
         }
         println!("conductor: submitted {text:?}");
+        self.ui.clear();
         self.ui.add(Speaker::You, &text);
+        self.said = text.clone();
+        self.programs.clear();
+        self.last = None;
         if self.local_intent(&text) {
             return;
         }

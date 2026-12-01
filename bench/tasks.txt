@@ -1,0 +1,347 @@
+# Atrium benchmark tasks: 40 realistic tasks over the 500-file corpus.
+#
+# Each task:
+#   [ID] category
+#   say:     what the person types into the Prompt
+#   atrium:  what Claude does: one program per tool call, separated by " ;; ".
+#            This is the ORACLE: the program a competent model would write
+#            given only the Vault's schema and the summaries of earlier calls.
+#            `undo` and `@undo-entry N` are the person's own actions (Reflex /
+#            the Seal timeline, no model). `unsupported: why` = Atrium can't.
+#   atrium[key]: a variant used when the imported Vault has that key (the
+#            model adapts its program to the schema it is shown).
+#   truth:   the right answer, as a query over the ground-truth manifest.
+#   score:   set | total amount | count | open | state PROGRAM |
+#            content PROGRAM ~ "TEXT" | exists PROGRAM = N (or > N) |
+#            rows N (the final view shows N objects)       (all must pass)
+#   base:    the folder-and-apps strategy, modelled with KLM-GOMS (bench.rs):
+#            go DIR[, DIR/*] · search TERM (name + content, like Spotlight) ·
+#            filter-name W · scan · names · thumbs · open · pick · sheet FIELDS ·
+#            sum · count · count-names · group · tag · delete · rename ·
+#            edit N · create N · app · export · mail · trash (delete a folder)
+#   setup:   a program the person ran before the task (each is one change).
+#   recover: yes = also check that undo restores the exact prior state.
+#
+# Today is 2026-12-01, so "last summer" is June–August 2026.
+
+## Find one thing
+
+[F01] find
+say: open my note about planting garlic
+atrium: note where text ~ garlic | open
+truth: note where text ~ garlic
+score: open
+base: search garlic; pick
+
+[F02] find
+say: find my receipts from Hotel Alfama
+atrium: receipt where merchant ~ alfama sort date | table date amount
+atrium[duplicate_of]: receipt where merchant ~ alfama and missing duplicate_of sort date | table date amount
+truth: receipt where merchant ~ alfama and missing dup_of
+score: set
+base: search alfama; open
+
+[F03] find
+say: open the lease agreement
+atrium: * where title ~ lease | open
+truth: document where topic = "Lease agreement"
+score: open
+base: go Documents; filter-name lease; pick
+
+[F04] find
+say: show me my CV
+atrium: * where title ~ cv | open
+truth: document where topic = CV
+score: open
+base: go Documents; filter-name cv; pick
+
+[F05] find
+say: find my bank statement for April 2026
+atrium: * where text ~ "statement 2026-04" | list title
+atrium[month]: statement where month = 2026-04 | list title
+truth: statement where date = 2026-04
+score: set
+base: go Documents/Statements; filter-name 2026-04; search "statement 2026-04"; pick
+
+[F06] find
+say: open the notes from my meeting with Ana
+atrium: * where text ~ "meeting with ana" | list title
+truth: note where text ~ "meeting with ana"
+score: set
+base: search "meeting with ana"; names
+
+[F07] find
+say: show my workout log
+atrium: * where text ~ "workout log" | list title
+truth: note where text ~ "workout log"
+score: set
+base: search "workout log"; names
+
+[F08] find
+say: which documents do I have about my car insurance?
+atrium: * where title ~ insurance | list title
+truth: document where topic = "Car insurance policy"
+score: set
+base: go Documents; filter-name insurance; names
+
+## Gather a set
+
+[G01] gather
+say: show last summer's receipts as a table
+atrium: receipt where when in 2026-06..2026-08 sort date | table date merchant amount | total amount
+atrium[duplicate_of]: receipt where when in 2026-06..2026-08 and missing duplicate_of sort date | table date merchant amount | total amount
+truth: receipt where date in 2026-06..2026-08 and missing dup_of
+score: set
+score: total amount
+base: go Receipts/2026/06, Receipts/2026/07, Receipts/2026/08; open; sheet date,merchant,amount; sum
+
+[G02] gather
+say: show the photos from the Lisbon trip
+atrium: photo where path ~ lisbon | list taken ;; photo where when in 2026-07-10..2026-07-19 | grid
+truth: photo where trip = Lisbon
+score: set
+base: go Photos/Lisbon; thumbs
+
+[G03] gather
+say: all my notes about the garden
+atrium: * where text ~ garden | list title
+atrium[topic]: * where topic = garden | list title
+truth: note where topic = Garden
+score: set
+base: search garden; names
+
+[G04] gather
+say: my bank statements from 2026
+atrium: * where text ~ "bank statement 2026" | list title
+atrium[month]: statement where month in 2026 sort month | list title
+truth: statement where date in 2026
+score: set
+base: go Documents/Statements; filter-name 2026; names
+
+[G05] gather
+say: show the photos from our Alps trip
+atrium: photo where path ~ alps | list taken ;; photo where when in 2026-02-14..2026-02-21 | grid
+truth: photo where trip = Alps
+score: set
+base: go Photos/Alps; thumbs
+
+[G06] gather
+say: list the receipts from the Berlin trip
+atrium: photo where path ~ berlin | list taken ;; receipt where when in 2025-10-03..2025-10-07 | table date merchant amount
+atrium[duplicate_of]: photo where path ~ berlin | list taken ;; receipt where when in 2025-10-03..2025-10-07 and missing duplicate_of | table date merchant amount
+truth: receipt where trip = Berlin and missing dup_of
+score: set
+base: go Receipts/2025/10; open
+
+[G07] gather
+say: everything from the beach weekend
+atrium: photo where path ~ beach | list taken ;; * where when in 2026-08-22..2026-08-24 and missing duplicate_of | list title
+truth: * where trip = "Beach weekend" and missing dup_of
+score: set
+base: go Photos/Beach weekend; thumbs; go Receipts/2026/08; open
+
+[G08] gather
+say: show the receipts that came by e-mail
+atrium: * where text ~ "your receipt from" | table title
+truth: receipt where format = email
+score: set
+base: search "your receipt from"; names
+
+[G09] gather
+say: my taxi receipts from this year
+atrium: receipt where merchant ~ taxi and when in 2026 sort date | table date merchant amount
+atrium[duplicate_of]: receipt where merchant ~ taxi and when in 2026 and missing duplicate_of sort date | table date merchant amount
+truth: receipt where merchant ~ taxi and date in 2026 and missing dup_of
+score: set
+base: search taxi; open
+
+[G10] gather
+say: list all my untitled notes
+atrium: * where title ~ untitled | list title
+truth: note where path ~ untitled
+score: set
+base: go Notes; filter-name untitled; names
+
+## Aggregate
+
+[A01] aggregate
+say: how much did I spend in July 2026?
+atrium: receipt where when in 2026-07 | total amount
+atrium[duplicate_of]: receipt where when in 2026-07 and missing duplicate_of | total amount
+truth: receipt where date in 2026-07 and missing dup_of
+score: total amount
+base: go Receipts/2026/07; open; sheet amount; sum
+
+[A02] aggregate
+say: how much did the Lisbon trip cost?
+atrium: photo where path ~ lisbon | list taken ;; receipt where when in 2026-07-10..2026-07-19 | total amount
+atrium[duplicate_of]: photo where path ~ lisbon | list taken ;; receipt where when in 2026-07-10..2026-07-19 and missing duplicate_of | total amount
+truth: receipt where trip = Lisbon and missing dup_of
+score: total amount
+base: go Receipts/2026/07; open; sheet amount; sum
+
+[A03] aggregate
+say: what have I spent at Greenleaf Market this year?
+atrium: receipt where merchant ~ greenleaf and when in 2026 | total amount
+atrium[duplicate_of]: receipt where merchant ~ greenleaf and when in 2026 and missing duplicate_of | total amount
+truth: receipt where merchant = "Greenleaf Market" and date in 2026 and missing dup_of
+score: total amount
+base: search greenleaf; open; sheet amount; sum
+
+[A04] aggregate
+say: how many receipts do I have from 2025?
+atrium: receipt where when in 2025 | count
+atrium[duplicate_of]: receipt where when in 2025 and missing duplicate_of | count
+truth: receipt where date in 2025 and missing dup_of
+score: count
+base: go Receipts/2025/*; open; count
+
+[A05] aggregate
+say: break down last summer's spending by merchant
+atrium: receipt where when in 2026-06..2026-08 | group merchant total amount
+atrium[duplicate_of]: receipt where when in 2026-06..2026-08 and missing duplicate_of | group merchant total amount
+truth: receipt where date in 2026-06..2026-08 and missing dup_of
+score: set
+base: go Receipts/2026/06, Receipts/2026/07, Receipts/2026/08; open; sheet merchant,amount; group
+
+[A06] aggregate
+say: how many photos did I take in 2026?
+atrium: photo where when in 2026 | count
+truth: photo where date in 2026
+score: count
+base: go DCIM, Photos/*; thumbs; count
+
+[A07] aggregate
+say: what have I paid Bike Rental in total?
+atrium: receipt where merchant ~ "bike rental" | total amount
+truth: receipt where merchant = "Bike Rental" and missing dup_of
+score: total amount
+base: search "bike rental"; open; sheet amount; sum
+
+[A08] aggregate
+say: how many notes have I written since June?
+atrium: note where when >= 2026-06-01 | count
+truth: note where date >= 2026-06-01
+score: count
+base: go Notes, Desktop; scan; names; count-names
+
+## Organise (changes)
+
+[W01] organise
+say: tag the receipts from the Lisbon trip with trip Lisbon
+atrium: photo where path ~ lisbon | list taken ;; update receipt where when in 2026-07-10..2026-07-19 set trip=Lisbon
+truth: receipt where trip = Lisbon
+score: state receipt where trip = Lisbon
+recover: yes
+base: go Receipts/2026/07; open; tag
+
+[W02] organise
+say: file every taxi receipt under transport
+atrium: update receipt where merchant ~ taxi set category=transport
+truth: receipt where merchant ~ taxi
+score: state receipt where category = transport
+recover: yes
+base: search taxi; open; tag
+
+[W03] organise
+say: add "water the tomatoes daily" to my Garden 4 note
+atrium: append note where title = "Garden 4" "Water the tomatoes daily."
+truth: note where path = "Notes/Garden 4.md"
+score: content note where title = "Garden 4" ~ "Water the tomatoes daily."
+recover: yes
+base: go Notes; filter-name "garden 4"; pick; edit 26
+
+[W04] organise
+say: mark the duplicate receipts as duplicates
+atrium: update receipt where filename ~ "(1)" set duplicate=yes
+atrium[duplicate_of]: update receipt where has duplicate_of set duplicate=yes
+truth: receipt where has dup_of
+score: state receipt where duplicate = yes
+recover: yes
+base: go Downloads; filter-name "(1)"; names; tag
+
+[W05] organise
+say: delete the duplicate receipts
+atrium: delete receipt where filename ~ "(1)"
+atrium[duplicate_of]: delete receipt where has duplicate_of
+truth: receipt where has dup_of
+score: exists receipt where filename ~ "(1)" = 0
+recover: yes
+base: go Downloads; filter-name "(1)"; names; delete
+
+[W06] organise
+say: give my untitled notes proper titles based on what they say
+atrium: unsupported: needs a different value per object; the language has no per-object update and the model never sees all twenty notes
+truth: note where path ~ untitled
+score: set
+base: go Notes; filter-name untitled; open; rename
+
+[W07] organise
+say: file the photographed receipts as receipts
+atrium: unsupported: v1/v2 import cannot tell a receipt photo from a photo; needs vision enrichment
+atrium[enriched_by_model]: receipt where path ~ dcim | list title
+truth: receipt where format = photo
+score: set
+base: go DCIM; thumbs; tag
+
+## Track
+
+[T01] track
+say: log today's workout: 5 km run
+atrium: create habit set name=workout, date=2026-12-01, detail="5 km run"
+truth: habit
+score: exists habit where date = 2026-12-01 = 1
+recover: yes
+base: search habits; pick; create 30
+
+[T02] track
+say: show my workouts this week
+setup: create habit set name=workout, date=2026-11-29, detail="swim 1 km"
+setup: create habit set name=workout, date=2026-11-30, detail="cycle 20 km"
+atrium: habit where name = workout and when in 2026-11-29..2026-12-05 sort date | table date detail
+truth: habit
+score: rows 2
+base: search habits; pick
+
+## Recover
+
+[U01] recover
+say: undo
+setup: update receipt where merchant ~ taxi set category=transport
+atrium: undo
+truth: receipt where merchant ~ taxi
+score: exists receipt where category = transport = 0
+base: search taxi; open; tag
+
+[U02] recover
+say: undo that
+atrium: undo
+truth: *
+score: exists * = 0
+base: go Imported; trash
+
+[U03] recover
+say: (picks the garden-note edit in the Seal timeline, after other changes)
+setup: append note where title = "Garden 4" "Water the tomatoes daily."
+setup: update receipt where merchant ~ taxi set category=transport
+atrium: @undo-entry 1
+truth: note where path = "Notes/Garden 4.md"
+score: exists note where text ~ "water the tomatoes daily" = 0
+score: exists receipt where category = transport > 0
+base: go Notes; filter-name "garden 4"; pick; edit 26
+
+## Share (export)
+
+[E01] share
+say: put the 2025 receipts on my USB stick for the accountant
+atrium: unsupported: no export to removable media in M1
+truth: receipt where date in 2025 and missing dup_of
+score: set
+base: go Receipts/2025/*; names; export
+
+[E02] share
+say: e-mail the April 2026 statement to my accountant
+atrium: unsupported: no e-mail in M1 (needs connectors and the Seal's external class)
+truth: statement where date = 2026-04
+score: set
+base: search "statement 2026-04"; pick; mail

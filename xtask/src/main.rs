@@ -4,6 +4,8 @@
 //!   cargo xtask run [options]         build, boot in QEMU, watch the serial log
 //!   cargo xtask test                  run host unit tests for the libraries
 //!   cargo xtask provenance            fail if any non-workspace crate is in Cargo.lock
+//!   cargo xtask sim [PROGRAM]...      run the shell on Linux, no QEMU (see sim.rs)
+//!   cargo xtask bench [options]       run the benchmark (see bench.rs, bench/README.md)
 //!
 //! run options:
 //!   --expect TEXT     wait for TEXT on the serial log (repeatable, in order)
@@ -18,7 +20,11 @@
 //!   --smp N, --mem SIZE, --net, --ca-file PATH
 //!   --api-key-file PATH | --api-key-env VAR   pass a Claude API key via fw_cfg (dev only)
 
+mod bench;
 mod corpus;
+mod enrich;
+mod screen;
+mod sim;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -54,8 +60,10 @@ fn main() -> ExitCode {
         Some("run") => build().and_then(|_| run(&args[1..])),
         Some("test") => test(),
         Some("provenance") => provenance(),
+        Some("sim") => sim::main(&args[1..]),
+        Some("bench") => bench::main(&args[1..]),
         _ => {
-            eprintln!("usage: cargo xtask <build|run|test|provenance> [options]");
+            eprintln!("usage: cargo xtask <build|run|test|provenance|sim|bench> [options]");
             return ExitCode::from(2);
         }
     };
@@ -71,7 +79,7 @@ fn main() -> ExitCode {
 /// Server binaries packed into the boot bundle, in start order.
 const SERVERS: &[&str] = &["glass", "inputd", "netd", "vaultd", "mediad", "conductor"];
 
-fn build() -> Result<PathBuf, String> {
+pub fn build() -> Result<PathBuf, String> {
     provenance()?;
     let mut c = cargo();
     c.args(["build", "--release", "-p", "ignition", "--target", "x86_64-unknown-uefi"]);
@@ -279,6 +287,7 @@ fn start_mock(o: &mut RunOptions) -> Result<Child, String> {
     let child = Command::new("python3")
         .arg(root().join("xtask/mock_claude.py"))
         .arg(&cert).arg(&key).arg(MOCK_PORT.to_string())
+        .arg(root().join("bench/tasks.txt"))
         .stdout(Stdio::null())
         .spawn()
         .map_err(|e| format!("starting the mock: {e}"))?;
@@ -286,7 +295,7 @@ fn start_mock(o: &mut RunOptions) -> Result<Child, String> {
     Ok(child)
 }
 
-fn run(args: &[String]) -> Result<(), String> {
+pub fn run(args: &[String]) -> Result<(), String> {
     let mut o = parse_run(args)?;
     let mut mock = if o.mock { Some(start_mock(&mut o)?) } else { None };
     let result = run_qemu(&o);

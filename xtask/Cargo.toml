@@ -6,3 +6,8 @@ publish.workspace = true
 
 [dependencies]
 gfx = { path = "../lib/gfx" }
+media = { path = "../lib/media" }
+shell = { path = "../lib/shell" }
+ui = { path = "../lib/ui" }
+vault = { path = "../lib/vault" }
+web = { path = "../lib/web" }

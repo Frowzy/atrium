@@ -1,4 +1,4 @@
-# Atrium — M0 "Spark"
+# Atrium (M0 "Spark" done; M1 "Atrium" in progress)
 
 A Claude-first operating system for x86-64, written from scratch (see `DESIGN.md` for
 the full design). M0 proves the thesis end to end: a machine running only Atrium's
@@ -25,8 +25,13 @@ anything outside this workspace. The only external code in the image is Rust's
 | `servers/glass` | Owns the framebuffer, renders the frame from model updates |
 | `servers/inputd` | virtio-input keyboard driver |
 | `servers/netd` | virtio-net driver + the TCP/IP stack, socket service over a channel |
-| `servers/conductor` | The Claude runtime: Prompt, conversation, warm TLS link, streaming Messages API |
-| `xtask/` | Dev tool (never ships): build the ESP, boot QEMU, scripted QMP typing, screenshots, mock API |
+| `lib/vault`, `servers/vaultd` | Vault v1: log-structured, versioned objects with provenance, conflict-aware revert by cause, on virtio-blk |
+| `lib/fat`, `lib/media`, `servers/mediad` | Read-only FAT12/16/32; what an imported file *is* (v1/v2 heuristics, model enrichment); import from a second disk |
+| `lib/shell` | The shell core, sans-IO: the Vault query language, views, changesets, broker policy and journal, Reflex, Claude's two tools |
+| `servers/conductor` | The Claude runtime: Prompt, warm TLS link, streaming Messages API with the tool loop, the shell core over vaultd |
+| `xtask/` | Dev tool (never ships): build the ESP, boot QEMU, scripted QMP typing, screenshots, mock API, corpus, **host simulator and benchmark** |
+| `bench/` | 40 benchmark tasks and the generated results (see bench/README.md) |
+| `docs/` | M1 plan, red-team, design alternatives, spikes |
 
 ## Build, run, test
 
@@ -43,6 +48,23 @@ cargo xtask run --mock --expect "Claude link ready" --type "hello" --expect "cla
 
 ```bash
 cargo xtask run --net --ca-file /etc/ssl/certs/ca-certificates.crt --api-key-env ANTHROPIC_API_KEY --expect "Claude link ready" --type "hello" --expect "claude replied"
+```
+
+Try an idea in seconds on Linux, with no QEMU (the same shell, Vault and import
+code the servers run):
+
+```bash
+cargo xtask sim --png target/sim/screen.png "receipt where when in 2026-06..2026-08 | table date merchant amount | total amount" undo
+```
+
+Run the benchmark on the simulator, then in QEMU (checking the two agree line by line):
+
+```bash
+cargo xtask bench
+```
+
+```bash
+cargo xtask bench --qemu
 ```
 
 `--interactive` keeps QEMU running; `--net` adds a virtio-net card (QEMU user
@@ -62,6 +84,21 @@ are never written into the image.
 Host tests: 44 (crypto known-answer vectors from the RFCs/FIPS, RSA signatures from an
 independent implementation, the real gateway certificate chain, TCP with packet loss,
 DHCP, DNS, JSON/HTTP/SSE).
+
+## M1 status
+| Checkpoint | Result |
+|---|---|
+| 1. Vault v1 | Objects with versions and provenance; 200 power-cut trials; the conversation survives reboot |
+| 2. Import | 500 files from a FAT stick in ~270 ms under one undoable cause |
+| 2.5 Measurement | Messy corpus with ground truth; 40 tasks; modelled folder-and-apps baseline; host simulator; QEMU harness with **39/39 results identical** to the simulator |
+| 3. (started) | Query language for reads, changesets for writes, broker policy and journal, tool loop in the conductor. The broker as its own server is next |
+
+Headline (bench/results.md, oracle programs, KLM times):
+- Atrium takes ~1 step and ~16 s per task against ~28 steps and ~40 s.
+- With today's import it gets **fewer tasks right than folders** (20 vs 26 of 40).
+- With better local heuristics it gets 25, and with ideal enrichment 35.
+
+The spikes in docs/spikes/ explain what that means.
 
 ## Known limits (M0)
 

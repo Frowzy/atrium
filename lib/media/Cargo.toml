@@ -1,0 +1,11 @@
+[package]
+name = "media"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+web = { path = "../web" }

@@ -12,6 +12,15 @@ pub struct VaultClient {
     next: u32,
 }
 
+/// One object write for [`VaultClient::put_items`].
+pub struct PutItem<'a> {
+    pub id: Option<u64>,
+    pub ty: &'a str,
+    pub props: &'a [(String, String)],
+    pub content: &'a [u8],
+    pub deleted: bool,
+}
+
 pub struct QuerySpec<'a> {
     pub ty: Option<&'a str>,
     /// (op, key, value, hi): op is '=', '~' (contains) or '[' (range).
@@ -61,14 +70,27 @@ impl VaultClient {
     /// Writes many objects in one pipelined burst (vaultd commits them
     /// together). Returns the new ids in order.
     pub fn put_many(&mut self, items: &[(&str, Vec<(String, String)>, Vec<u8>)], actor: &str, cause: &str) -> Result<Vec<u64>, String> {
+        let items: Vec<PutItem> = items.iter().map(|(ty, props, content)| PutItem { id: None, ty, props, content, deleted: false }).collect();
+        self.put_items(&items, actor, cause)
+    }
+
+    /// Writes new versions (or new objects) in one pipelined burst under one
+    /// cause, so vaultd group-commits them together.
+    pub fn put_items(&mut self, items: &[PutItem], actor: &str, cause: &str) -> Result<Vec<u64>, String> {
         let first = self.next + 1;
-        for (ty, props, content) in items {
+        for it in items {
             self.next += 1;
-            let mut w = Writer::new(msg::PUT).u32(msg::REQ, self.next).str(msg::TYPE, ty);
-            for (k, v) in props {
+            let mut w = Writer::new(msg::PUT).u32(msg::REQ, self.next).str(msg::TYPE, it.ty);
+            if let Some(id) = it.id {
+                w = w.u64(msg::ID, id);
+            }
+            for (k, v) in it.props {
                 w = w.str(msg::KEY, k).str(msg::VALUE, v);
             }
-            let m = w.bytes(msg::CONTENT, content).str(msg::ACTOR, actor).str(msg::CAUSE, cause).finish();
+            if it.deleted {
+                w = w.u8(msg::DELETED, 1);
+            }
+            let m = w.bytes(msg::CONTENT, it.content).str(msg::ACTOR, actor).str(msg::CAUSE, cause).finish();
             crate::send(self.ch, &m, &[]).map_err(|e| alloc::format!("vault unreachable: {e:?}"))?;
         }
         let mut ids = alloc::vec![0u64; items.len()];
