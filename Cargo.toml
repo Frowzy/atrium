@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = [
+    "ignition",
+    "keel",
+    "lib/bootinfo",
+    "lib/crypto",
+    "lib/x86",
+    "lib/virtio",
+    "lib/x509",
+    "lib/tls",
+    "lib/web",
+    "servers/hello",
+    "servers/inputd",
+    "servers/glass",
+    "servers/conductor",
+    "servers/netd",
+    "lib/elf",
+    "lib/gfx",
+    "lib/heap",
+    "lib/net",
+    "lib/proto",
+    "lib/rt",
+    "lib/ui",
+    "xtask",
+]
+# Host-buildable crates only. Boot crates are built per-target by `cargo xtask build`.
+default-members = ["lib/bootinfo", "lib/crypto", "lib/elf", "lib/gfx", "lib/heap", "lib/net", "lib/proto", "lib/ui", "lib/x509", "lib/tls", "lib/web", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+debug = 1
+# Arithmetic overflow checks stay on: cheap insurance for AI-written code in M0.
+overflow-checks = true

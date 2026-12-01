@@ -1,0 +1,15 @@
+[package]
+name = "ignition"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bootinfo = { path = "../lib/bootinfo" }
+x86 = { path = "../lib/x86" }
+elf = { path = "../lib/elf" }
+
+[[bin]]
+name = "ignition"
+test = false
+bench = false

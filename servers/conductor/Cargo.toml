@@ -1,0 +1,17 @@
+[package]
+name = "conductor"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rt = { path = "../../lib/rt" }
+crypto = { path = "../../lib/crypto" }
+x509 = { path = "../../lib/x509" }
+tls = { path = "../../lib/tls" }
+web = { path = "../../lib/web" }
+
+[[bin]]
+name = "conductor"
+test = false
+bench = false

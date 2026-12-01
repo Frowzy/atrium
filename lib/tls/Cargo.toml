@@ -1,0 +1,12 @@
+[package]
+name = "tls"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+crypto = { path = "../crypto" }
+x509 = { path = "../x509" }

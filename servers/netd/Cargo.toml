@@ -1,0 +1,15 @@
+[package]
+name = "netd"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rt = { path = "../../lib/rt" }
+virtio = { path = "../../lib/virtio" }
+net = { path = "../../lib/net" }
+
+[[bin]]
+name = "netd"
+test = false
+bench = false

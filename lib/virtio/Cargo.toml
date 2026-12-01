@@ -1,0 +1,12 @@
+[package]
+name = "virtio"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+test = false
+
+[dependencies]
+rt = { path = "../rt" }

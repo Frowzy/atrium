@@ -1,0 +1,19 @@
+[package]
+name = "keel"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bootinfo = { path = "../lib/bootinfo" }
+x86 = { path = "../lib/x86" }
+heap = { path = "../lib/heap" }
+proto = { path = "../lib/proto" }
+elf = { path = "../lib/elf" }
+gfx = { path = "../lib/gfx" }
+ui = { path = "../lib/ui" }
+
+[[bin]]
+name = "keel"
+test = false
+bench = false

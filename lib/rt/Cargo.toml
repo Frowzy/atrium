@@ -1,0 +1,13 @@
+[package]
+name = "rt"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+test = false
+
+[dependencies]
+heap = { path = "../heap" }
+proto = { path = "../proto" }
