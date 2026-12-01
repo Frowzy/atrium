@@ -76,6 +76,8 @@ struct Warden {
     glass: Handle,
     conductor: Handle,
     cards: u32,
+    /// mediad's export channel (the attached USB stick), if any.
+    media: Option<Handle>,
 }
 
 fn main(mut boot: Bootstrap) {
@@ -83,6 +85,7 @@ fn main(mut boot: Bootstrap) {
     let glass = boot.take("seal").expect("no seal channel");
     let conductor = boot.take("shell").expect("no shell channel");
     let chord = boot.take("chord");
+    let media = boot.take("media");
     let mut vault = vault;
     let desk = match shell::desk::Desk::open(&mut RemoteStore(&mut vault)) {
         Ok(d) => d,
@@ -91,7 +94,7 @@ fn main(mut boot: Bootstrap) {
             return;
         }
     };
-    let mut w = Warden { vault, desk, glass, conductor, cards: 0 };
+    let mut w = Warden { vault, desk, glass, conductor, cards: 0, media };
     let sh = w.desk.current();
     let lenses = sh.canvas.iter().filter(|v| v.lens.is_some()).count();
     println!(
@@ -320,12 +323,72 @@ impl Warden {
         }
     }
 
+    /// Performs approved external effects (exports to the USB stick), then
+    /// records each in the journal as external. Returns the last outcome.
+    fn perform_outbox(&mut self) -> Option<Outcome> {
+        use rt::proto::media as m;
+        let outbox: Vec<shell::Outbound> = core::mem::take(&mut self.desk.active().outbox);
+        let mut last = None;
+        for out in outbox {
+            let result = match self.media {
+                None => Err(String::from("there is no USB stick attached")),
+                Some(ch) => {
+                    let rows = RemoteStore(&mut self.vault).rows(None).unwrap_or_default();
+                    let mut sent = 0;
+                    for id in &out.ids {
+                        let Some(row) = rows.iter().find(|r| r.id == *id) else { continue };
+                        let content = RemoteStore(&mut self.vault).content(*id).unwrap_or_default();
+                        let path = format!(
+                            "Atrium export/{}",
+                            row.prop("path").map(String::from).unwrap_or_else(|| format!("{}.txt", row.get("title").unwrap_or_default().replace('/', "-")))
+                        );
+                        let modified = row.prop("modified").map(String::from).or_else(|| row.get("when").map(|d| format!("{d}T12:00:00"))).unwrap_or_default();
+                        let msg = Writer::new(m::EXPORT_FILE).u32(m::REQ, 1).str(m::PATH, &path).bytes(m::CONTENT, &content).str(m::MODIFIED, &modified).finish();
+                        if rt::send(ch, &msg, &[]).is_ok() {
+                            sent += 1;
+                        }
+                    }
+                    let _ = rt::send(ch, &Writer::new(m::EXPORT_END).u32(m::REQ, 1).finish(), &[]);
+                    // Wait for mediad's answer: how many it actually wrote.
+                    loop {
+                        match rt::try_recv(ch) {
+                            Ok((data, _)) => {
+                                let Some(r) = Reader::new(&data) else { continue };
+                                if r.kind == m::EXPORT_DONE {
+                                    let done = r.u64(m::DONE).unwrap_or(0) as usize;
+                                    break match r.str(m::ERROR) {
+                                        Some(e) => Err(format!("{e} after {done} of {sent} files")),
+                                        None => Ok(done),
+                                    };
+                                }
+                            }
+                            Err(Error::ShouldWait) => {
+                                if rt::wait(&[ch], Some(120_000_000)).is_err() {
+                                    break Err(String::from("the stick did not answer"));
+                                }
+                            }
+                            Err(e) => break Err(format!("{e:?}")),
+                        }
+                    }
+                }
+            };
+            println!("warden: export {}: {result:?}", out.cause);
+            last = Some(self.desk.active().sent(&mut RemoteStore(&mut self.vault), out, result));
+        }
+        last
+    }
+
     /// The consent chord: approve whatever is waiting in the Seal.
     fn on_chord(&mut self) {
         if self.desk.current().pending().is_none() {
             return;
         }
-        let out = self.desk.active().approve(&mut RemoteStore(&mut self.vault), rt::unix_time());
+        let mut out = self.desk.active().approve(&mut RemoteStore(&mut self.vault), rt::unix_time());
+        if matches!(out, Outcome::Sending { .. }) {
+            if let Some(done) = self.perform_outbox() {
+                out = done;
+            }
+        }
         println!("warden: approved in the Seal: {}", out.for_model());
         let rows = RemoteStore(&mut self.vault).rows(None).unwrap_or_default();
         let ev = Writer::new(msg::APPROVED)
@@ -350,7 +413,13 @@ impl Warden {
                 i + 1,
                 self.desk.current().journal.entries.len(),
                 e.summary,
-                if e.undone_by.is_some() { "undone (Enter redoes)" } else { "Enter undoes" }
+                if e.class != shell::broker::Class::Local {
+                    "left this machine: can't be undone"
+                } else if e.undone_by.is_some() {
+                    "undone (Enter redoes)"
+                } else {
+                    "Enter undoes"
+                }
             ),
             _ => String::from("no history"),
         }
@@ -369,9 +438,12 @@ impl Warden {
             let diffs = RemoteStore(&mut self.vault).diff(&e.cause).unwrap_or_default();
             let mut lines = alloc::vec![
                 format!("by {} · {}", e.agent, e.decision),
-                match &e.undone_by {
-                    Some(by) => format!("undone ({by}): Enter redoes it"),
-                    None => format!("{} object{}: Enter undoes it", e.objects, if e.objects == 1 { "" } else { "s" }),
+                match (&e.undone_by, e.class) {
+                    (_, shell::broker::Class::External | shell::broker::Class::Financial) => {
+                        format!("{} object{} left this machine: it can't be undone", e.objects, if e.objects == 1 { "" } else { "s" })
+                    }
+                    (Some(by), _) => format!("undone ({by}): Enter redoes it"),
+                    (None, _) => format!("{} object{}: Enter undoes it", e.objects, if e.objects == 1 { "" } else { "s" }),
                 },
             ];
             lines.extend(diffs.iter().map(|d| d.line()));
@@ -418,7 +490,9 @@ impl Warden {
         self.send(w.finish());
         let mut w = Writer::new(ui::SET_TIMELINE);
         for e in &self.desk.current().journal.entries {
-            w = w.str(ui::TEXT, &e.summary).u8(ui::FLAG, e.undone_by.is_some() as u8);
+            // 0 live, 1 undone, 2 left the machine (can't be undone).
+            let flag = if e.class != shell::broker::Class::Local { 2 } else { e.undone_by.is_some() as u8 };
+            w = w.str(ui::TEXT, &e.summary).u8(ui::FLAG, flag);
         }
         if let Some(i) = self.desk.current().scrub {
             w = w.u32(ui::CURSOR, i as u32);

@@ -531,3 +531,29 @@ fn the_desk_learns_from_finished_turns_and_remembers_after_a_reboot() {
     let Some(Outcome::Shown(view)) = desk.local(&mut v, "my bakery receipts from 2026", "reflex", 1) else { panic!() };
     assert_eq!(view.ids.len(), 1);
 }
+
+#[test]
+fn exports_always_ask_leave_the_vault_alone_and_cannot_be_undone() {
+    let mut v = sample();
+    let mut sh = Shell::new("ws");
+    let before = v.stats().versions;
+    // Even the person's own programs ask: the effect leaves the machine.
+    let out = sh.run(&mut v, "export receipt where when in 2026", "person", None, false, 0);
+    assert!(matches!(out, Outcome::NeedsApproval { objects: 4, ref reason, .. } if reason.contains("can't be undone")), "{out:?}");
+    let (_, _, diffs) = sh.proposal(&mut v).unwrap();
+    assert!(diffs[0].line().ends_with("copied to the USB stick (can't be undone)"));
+    assert!(matches!(sh.approve(&mut v, 1), Outcome::Sending { objects: 4, .. }));
+    let out = sh.outbox.pop().unwrap();
+    assert_eq!(out.ids.len(), 4);
+    // The broker copies, then reports back; the Vault itself did not change.
+    assert!(matches!(sh.sent(&mut v, out, Ok(4)), Outcome::Sent { objects: 4, .. }));
+    assert_eq!(v.stats().versions, before + 1, "only the journal record");
+    let e = sh.journal.entries.last().unwrap().clone();
+    assert_eq!(e.class, broker::Class::External);
+    // "undo" skips it (nothing local to undo), and undoing it directly is refused.
+    assert!(sh.undo(&mut v, None, 2).is_error());
+    let cause = e.cause.clone();
+    assert!(matches!(sh.undo(&mut v, Some(&cause), 3), Outcome::Error(ref m) if m.contains("left this machine")));
+    // Exports can't hide inside a multi-statement change.
+    assert!(sh.run(&mut v, "update note set x=1; export receipt", "claude", None, false, 4).is_error());
+}

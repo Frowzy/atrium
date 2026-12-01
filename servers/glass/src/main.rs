@@ -198,10 +198,12 @@ fn apply(model: &mut Model, data: &[u8], trusted: bool) {
             model.timeline.clear();
             for (tag, v) in r.fields() {
                 match tag {
-                    msg::TEXT => model.timeline.push(ui::Mark { label: String::from_utf8_lossy(v).into_owned(), undone: false }),
+                    msg::TEXT => model.timeline.push(ui::Mark { label: String::from_utf8_lossy(v).into_owned(), ..Default::default() }),
                     msg::FLAG => {
                         if let Some(m) = model.timeline.last_mut() {
-                            m.undone = v.first().copied().unwrap_or(0) != 0;
+                            let f = v.first().copied().unwrap_or(0);
+                            m.undone = f == 1;
+                            m.external = f == 2;
                         }
                     }
                     _ => {}

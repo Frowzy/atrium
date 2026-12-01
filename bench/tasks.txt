@@ -448,9 +448,9 @@ base: search taxi; open
 
 [E01] share
 say: put the 2025 receipts on my USB stick for the accountant
-atrium: unsupported: no export to removable media in M1
+atrium: export receipt where when in 2025 and missing duplicate_of
 truth: receipt where date in 2025 and missing dup_of
-score: set
+score: exported
 base: go Receipts/2025/*; names; export
 
 [E02] share

@@ -29,10 +29,31 @@ impl Disk for BlkDisk {
     }
 }
 
+impl fat::DiskMut for BlkDisk {
+    fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), fat::Error> {
+        self.0.write(sector, buf).map_err(|_| fat::Error::Io)
+    }
+    fn flush(&mut self) -> Result<(), fat::Error> {
+        self.0.flush().map_err(|_| fat::Error::Io)
+    }
+}
+
+/// "YYYY-MM-DDTHH:MM:SS" → FAT's (y, m, d, h, mi, s).
+fn stamp(iso: &str) -> (u16, u8, u8, u8, u8, u8) {
+    let n = |a: usize, b: usize| iso.get(a..b).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let y = n(0, 4) as u16;
+    if y < 1980 {
+        return (2026, 1, 1, 0, 0, 0);
+    }
+    (y, n(5, 7).max(1) as u8, n(8, 10).max(1) as u8, n(11, 13) as u8, n(14, 16) as u8, n(17, 19) as u8)
+}
+
 fn main(mut boot: Bootstrap) {
     let dev = boot.take("device").expect("no media device");
     let events = boot.take("events").expect("no events channel");
     let mut vault = VaultClient::new(boot.take("vault").expect("no vault channel"));
+    // The broker's channel: approved exports only (it holds the Seal).
+    let export = boot.take("export");
 
     let mut blk = match Blk::open(dev) {
         Ok(b) => b,
@@ -70,18 +91,38 @@ fn main(mut boot: Bootstrap) {
         .finish();
     let _ = rt::send(events, &m, &[]);
 
+    let channels: Vec<Handle> = core::iter::once(events).chain(export).collect();
+    let (mut written, mut failed): (u64, Option<String>) = (0, None);
     loop {
-        if rt::wait(&[events], None).is_err() {
-            return;
-        }
+        let Ok(which) = rt::wait(&channels, None) else { return };
         loop {
-            match rt::try_recv(events) {
+            match rt::try_recv(channels[which]) {
                 Ok((data, _)) => {
                     let Some(r) = Reader::new(&data) else { continue };
-                    if r.kind == msg::IMPORT {
-                        let req = r.u32(msg::REQ).unwrap_or(0);
-                        let cause = r.string(msg::CAUSE);
-                        import(&mut vol, &files, &mut vault, events, req, &cause, &serial);
+                    let req = r.u32(msg::REQ).unwrap_or(0);
+                    match r.kind {
+                        msg::IMPORT if which == 0 => {
+                            let cause = r.string(msg::CAUSE);
+                            import(&mut vol, &files, &mut vault, events, req, &cause, &serial);
+                        }
+                        msg::EXPORT_FILE if which == 1 => {
+                            if failed.is_none() {
+                                match vol.create(&r.string(msg::PATH), r.get(msg::CONTENT).unwrap_or(&[]), stamp(&r.string(msg::MODIFIED))) {
+                                    Ok(_) => written += 1,
+                                    Err(e) => failed = Some(alloc::format!("{e:?}")),
+                                }
+                            }
+                        }
+                        msg::EXPORT_END if which == 1 => {
+                            println!("mediad: exported {written} files to {serial:?}{}", failed.as_ref().map(|e| alloc::format!(" (stopped: {e})")).unwrap_or_default());
+                            let mut w = Writer::new(msg::EXPORT_DONE).u32(msg::REQ, req).u64(msg::DONE, written);
+                            if let Some(e) = failed.take() {
+                                w = w.str(msg::ERROR, &e);
+                            }
+                            let _ = rt::send(channels[1], &w.finish(), &[]);
+                            written = 0;
+                        }
+                        _ => {}
                     }
                 }
                 Err(Error::ShouldWait) => break,

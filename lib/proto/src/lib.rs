@@ -214,6 +214,12 @@ pub mod media {
     pub const IMPORT: u8 = 0x71; // REQ, CAUSE
     pub const PROGRESS: u8 = 0x72; // REQ, DONE, FILES
     pub const IMPORTED: u8 = 0x73; // REQ, DONE, BYTES, CAUSE, SUMMARY | ERROR
+    /// Broker → mediad: write one file onto the medium: REQ, PATH, CONTENT, MODIFIED.
+    pub const EXPORT_FILE: u8 = 0x74;
+    /// Broker → mediad: that was all of them: REQ → EXPORT_DONE.
+    pub const EXPORT_END: u8 = 0x75;
+    /// mediad → broker: REQ, DONE (files written) | ERROR.
+    pub const EXPORT_DONE: u8 = 0x76;
 
     pub const REQ: u8 = 1;
     pub const SERIAL: u8 = 2;
@@ -224,6 +230,10 @@ pub mod media {
     pub const DONE: u8 = 7;
     pub const SUMMARY: u8 = 8;
     pub const ERROR: u8 = 9;
+    pub const PATH: u8 = 10;
+    pub const CONTENT: u8 = 11;
+    /// "YYYY-MM-DDTHH:MM:SS"
+    pub const MODIFIED: u8 = 12;
 }
 
 /// Clients ↔ vaultd: the object store.

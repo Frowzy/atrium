@@ -121,6 +121,8 @@ enum Score {
     /// (program, at least?, n): exactly n results, or more than n.
     Exists(String, bool, usize),
     Rows(usize),
+    /// The objects copied to the stick are exactly the truth set.
+    Exported,
     /// Some table cell of the final view equals this text.
     Cell(String),
 }
@@ -212,6 +214,7 @@ fn parse_tasks(text: &str) -> Result<Vec<Task>, String> {
                     }
                     "rows" => Score::Rows(arg.trim().parse().map_err(|_| format!("line {}: rows N", n + 1))?),
                     "cell" => Score::Cell(arg.trim().into()),
+                    "exported" => Score::Exported,
                     other => return Err(format!("line {}: unknown score {other}", n + 1)),
                 });
             }
@@ -240,6 +243,8 @@ pub struct Run {
     /// Bytes returned to the model, and what a conventional function-call
     /// API would have returned (every selected row as JSON).
     pub to_model: usize,
+    /// Paths of the objects that were copied off the machine.
+    pub exported: Vec<String>,
     pub rows_json: usize,
     /// For changes: undo restored the exact prior state (Atrium), or the
     /// seconds a person needs to reverse it by hand (baseline).
@@ -303,6 +308,26 @@ fn pick(variants: &[(Option<String>, Vec<Action>)], v: &mut SimVault) -> Vec<Act
 }
 
 /// One of Claude's tool calls, as the broker runs it.
+/// The chord: approve what's pending, and (as the broker does) perform any
+/// approved export, here onto an imaginary stick. Returns the final outcome
+/// and the paths of what was copied.
+fn approve(desk: &mut Desk, v: &mut SimVault) -> (Outcome, Vec<String>) {
+    let out = desk.active().approve(v, 11);
+    if !matches!(out, Outcome::Sending { .. }) {
+        return (out, Vec::new());
+    }
+    let rows = v.rows(None).unwrap();
+    let mut copied = Vec::new();
+    let mut last = out;
+    for o in core::mem::take(&mut desk.active().outbox) {
+        let paths: Vec<String> = o.ids.iter().filter_map(|id| rows.iter().find(|r| r.id == *id)).filter_map(|r| r.prop("path").map(String::from)).collect();
+        let n = o.ids.len();
+        copied.extend(paths);
+        last = desk.active().sent(v, o, Ok(n));
+    }
+    (last, copied)
+}
+
 fn tool(desk: &mut Desk, v: &mut SimVault, p: &str) -> Outcome {
     let is_write = shell::query::parse_many(p).is_ok_and(|q| q[0].write.is_some());
     let input = web::json::Value::obj(vec![("program", p.into())]);
@@ -369,7 +394,11 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
                     run.steps += 1;
                     run.keys += 2;
                     secs += M + 2.0 * K;
-                    desk.active().approve(&mut v, 11)
+                    {
+                        let (out, copied) = approve(&mut desk, &mut v);
+                        run.exported.extend(copied);
+                        out
+                    }
                 }
                 Some(out) => out,
                 None => Outcome::Error(String::from("not a Reflex request")),
@@ -386,7 +415,11 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
                         run.steps += 1;
                         run.keys += 2;
                         secs += M + 2.0 * K;
-                        desk.active().approve(&mut v, 11)
+                        {
+                        let (out, copied) = approve(&mut desk, &mut v);
+                        run.exported.extend(copied);
+                        out
+                    }
                     }
                     Some(out) => out,
                     None => Outcome::Error(format!("nothing answers “{text}”")),
@@ -446,7 +479,11 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
                     run.steps += 1;
                     run.keys += 2;
                     secs += M + 2.0 * K;
-                    desk.active().approve(&mut v, 11)
+                    {
+                        let (out, copied) = approve(&mut desk, &mut v);
+                        run.exported.extend(copied);
+                        out
+                    }
                 } else {
                     out
                 }
@@ -518,6 +555,11 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
                 ok &= if *more { rows.len() > *n } else { rows.len() == *n };
             }
             Score::Rows(n) => ok &= last_view.as_ref().is_some_and(|view| view.ids.len() == *n),
+            Score::Exported => {
+                let got: HashSet<String> = run.exported.iter().cloned().collect();
+                (p, r) = prf(&got, want);
+                ok &= p >= 0.999 && r >= 0.999;
+            }
             Score::Cell(text) => {
                 ok &= last_view.as_ref().is_some_and(|view| matches!(&view.body, Body::Table { rows, .. } if rows.iter().flatten().any(|c| c == text)))
             }
@@ -813,6 +855,7 @@ fn run_baseline(task: &Task, rows: &[Row], want: &HashSet<String>, truth: &HashM
             Score::Content(..) | Score::Exists(..) => ok &= b.write_secs > 0.0 && (!b.selected || r >= 0.999),
             // Reading a sheet the person keeps by hand: modelled as success.
             Score::Rows(_) | Score::Cell(_) => {}
+            Score::Exported => ok &= r >= 0.999,
         }
     }
     run.ok = ok;
@@ -1094,6 +1137,7 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
     desk.active().record(&mut v, sim::IMPORT_CAUSE, "person", "import 500 files", 500, 0).unwrap();
     let oracle = oracle(&tasks);
     let mut inputs: Vec<(String, Input, String)> = Vec::new(); // (task, what is typed, expected line)
+    let mut exported: Vec<String> = Vec::new(); // what must be on the stick afterwards
     let line = |out: &Outcome, v: &mut SimVault| shell::result_line(out, &v.rows(None).unwrap());
     for t in &tasks {
         let actions = pick(&t.variants, &mut v);
@@ -1104,33 +1148,34 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
         }
         // Each input and the line it must produce, computed right away.
         let mut typed: Vec<(Input, String)> = Vec::new();
-        let say = |desk: &mut Desk, v: &mut SimVault, text: &str, typed: &mut Vec<(Input, String)>| {
+        let say = |desk: &mut Desk, v: &mut SimVault, text: &str, typed: &mut Vec<(Input, String)>, exported: &mut Vec<String>| {
             let (out, _) = type_say(desk, v, text, &oracle);
             let l = out.as_ref().map_or(String::from("text"), |o| line(o, v));
             typed.push((Input::Say(String::from(text)), l));
             if matches!(out, Some(Outcome::NeedsApproval { .. })) {
-                let out = desk.active().approve(v, 2);
+                let (out, copied) = approve(desk, v);
+                exported.extend(copied);
                 typed.push((Input::Chord, line(&out, v)));
             }
         };
         // Setups: the person types them as programs ("/do …").
         for s in &t.setup {
-            say(&mut desk, &mut v, &format!("/do {s}"), &mut typed);
+            say(&mut desk, &mut v, &format!("/do {s}"), &mut typed, &mut exported);
         }
         // Earlier turns Claude answered: typed, answered by the mock.
         for (phrase, _) in &t.learn {
-            say(&mut desk, &mut v, phrase, &mut typed);
+            say(&mut desk, &mut v, phrase, &mut typed, &mut exported);
         }
         let mut said = false;
         for a in &actions {
             match a {
                 // The task's request: whatever answers it (Reflex or Claude).
                 Action::Program(_) | Action::Reflex | Action::Undo if !said => {
-                    say(&mut desk, &mut v, &t.say, &mut typed);
+                    say(&mut desk, &mut v, &t.say, &mut typed, &mut exported);
                     said = true;
                 }
                 Action::Program(_) | Action::Reflex | Action::Undo => {}
-                Action::Say(text) => say(&mut desk, &mut v, text, &mut typed),
+                Action::Say(text) => say(&mut desk, &mut v, text, &mut typed, &mut exported),
                 Action::Edit(text) => {
                     let sh = desk.active();
                     sh.begin_edit(&mut v).map_err(|e| format!("{}: {e}", t.id))?;
@@ -1153,7 +1198,7 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
             }
         }
         if t.recover {
-            say(&mut desk, &mut v, "undo", &mut typed);
+            say(&mut desk, &mut v, "undo", &mut typed, &mut exported);
         }
         for (input, l) in typed {
             inputs.push((t.id.clone(), input, l));
@@ -1200,6 +1245,24 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
     let serial = fs::read_to_string(crate::root().join("target/run/serial.log")).unwrap_or_default();
     let got: Vec<String> = serial.lines().filter_map(|l| l.split_once("bench: result ").map(|(_, r)| r.trim().to_string())).collect();
 
+    // What actually reached the stick, read back by the host's mtools, and
+    // whether fsck.fat finds the volume clean after Atrium wrote to it.
+    let img = crate::root().join("target/media.img");
+    let mut on_stick: Vec<String> = Vec::new();
+    if let Ok(out) = std::process::Command::new("mdir").args(["-/", "-b", "-i"]).arg(&img).arg("::/Atrium export").env("MTOOLS_SKIP_CHECK", "1").env("LC_ALL", "C.UTF-8").output() {
+        for l in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(p) = l.trim().strip_prefix("::/Atrium export/") {
+                if !p.ends_with('/') {
+                    on_stick.push(p.into());
+                }
+            }
+        }
+    }
+    let fsck_ok = std::process::Command::new("fsck.fat").args(["-n"]).arg(&img).output().is_ok_and(|o| o.status.success());
+    let want: HashSet<&str> = exported.iter().map(String::as_str).collect();
+    let have: HashSet<&str> = on_stick.iter().map(String::as_str).collect();
+    let stick_ok = !want.is_empty() && want.iter().all(|p| have.contains(p));
+
     let mut s = String::new();
     let agree = inputs.iter().zip(got.iter()).filter(|((_, _, want), got)| want == *got).count();
     let _ = writeln!(s, "# Benchmark in QEMU vs. the simulator (generated by `cargo xtask bench --qemu`)\n");
@@ -1211,6 +1274,14 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
         if real { ", so a mismatch means Claude chose a different program than the oracle (better or worse: check it against the truth)" } else { ", so a mismatch means the simulator and the real servers have drifted apart" }
     );
     let _ = writeln!(s, "**{agree} of {} results identical**; QEMU run {}, {secs:.0} s wall time.\n", inputs.len(), if run.is_ok() { "completed" } else { "did NOT complete" });
+    let _ = writeln!(
+        s,
+        "**Export check:** the simulator expected {} files to reach the stick; the host's mtools found {} under `Atrium export/` ({}); fsck.fat {}.\n",
+        want.len(),
+        have.len(),
+        if stick_ok { "every expected file is there" } else { "MISSING files" },
+        if fsck_ok { "finds the volume clean" } else { "reports ERRORS" }
+    );
     if let Err(e) = &run {
         let _ = writeln!(s, "Run error: `{e}`\n");
     }
@@ -1227,6 +1298,6 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
     }
     let out = crate::root().join("bench/qemu.md");
     fs::write(&out, &s).map_err(|e| e.to_string())?;
-    println!("\n{agree}/{} QEMU results match the simulator; report: {}", inputs.len(), out.display());
+    println!("\n{agree}/{} QEMU results match the simulator; export on the stick: {} of {} files, fsck {}; report: {}", inputs.len(), have.len(), want.len(), if fsck_ok { "clean" } else { "ERRORS" }, out.display());
     run
 }

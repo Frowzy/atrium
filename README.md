@@ -26,13 +26,13 @@ anything outside this workspace. The only external code in the image is Rust's
 | `servers/inputd` | virtio-input keyboard driver |
 | `servers/netd` | virtio-net driver + the TCP/IP stack, socket service over a channel |
 | `lib/vault`, `servers/vaultd` | Vault v1: log-structured, versioned objects with provenance, conflict-aware revert by cause, on virtio-blk |
-| `lib/fat`, `lib/media`, `servers/mediad` | Read-only FAT12/16/32; what an imported file *is* (v1/v2 heuristics, model enrichment); import from a second disk |
+| `lib/fat`, `lib/media`, `servers/mediad` | FAT12/16/32 reading and writing (checked with fsck.fat and mtools); what an imported file *is* (v1/v2 heuristics, model enrichment); import from the stick, and approved exports onto it |
 | `lib/shell` | The shell core, sans-IO: the Vault query language, views, changesets, broker policy and journal, Reflex, Claude's two tools |
 | `servers/warden` | The broker: the only holder of the Vault channel. Runs the shell core, the delegation policy, taint and the effects journal; draws the Seal and canvas; receives the consent chord |
 | `servers/conductor` | The Claude runtime: Prompt, warm TLS link, streaming Messages API with the tool loop. No Vault capability: it asks the broker |
 | `xtask/` | Dev tool (never ships): build the ESP, boot QEMU, scripted QMP typing, screenshots, mock API, corpus, **host simulator and benchmark** |
 | `bench/` | 40 benchmark tasks and the generated results (see bench/README.md) |
-| `docs/` | M1 plan, red-team, design alternatives, spikes |
+| `docs/` | M1 and M2 plans, red-team, design alternatives, spikes |
 
 ## Build, run, test
 
@@ -107,6 +107,11 @@ Headline (bench/results.md, 51 tasks, oracle programs, KLM times):
 - Claude's own accuracy is still unmeasured (no API key).
 
 The spikes in docs/spikes/ explain what that means.
+
+## M2 status (docs/m2.md)
+| Checkpoint | Result |
+|---|---|
+| 1. Export | `export <query>` copies objects onto the USB stick under `Atrium export/`. It always needs the Seal and is journaled as external (it can't be undone, and the timeline says so). After the QEMU run, the harness reads the stick back with mtools and checks it with fsck.fat |
 
 ## Known limits (M0)
 

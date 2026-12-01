@@ -15,6 +15,8 @@ pub enum Kind {
     Changed,
     /// Brought back (a delete undone).
     Restored,
+    /// Copied off this machine.
+    Exported,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +37,7 @@ impl Diff {
             Kind::Created => String::from("created"),
             Kind::Deleted => String::from("deleted"),
             Kind::Restored => String::from("restored"),
+            Kind::Exported => String::from("copied to the USB stick (can't be undone)"),
             Kind::Changed => {
                 let mut parts: Vec<String> = self
                     .props
@@ -115,6 +118,10 @@ pub fn preview(cs: &Changeset, rows: &[Row]) -> Vec<Diff> {
                 }
                 let title = r.map_or_else(|| format!("#{id}"), |r| r.get("title").unwrap_or_default());
                 Diff { id: *id, title, kind: Kind::Changed, props: props_diff(&before, &after), content: false }
+            }
+            Op::Export { id } => {
+                let title = find(*id).map_or_else(|| format!("#{id}"), |r| r.get("title").unwrap_or_default());
+                Diff { id: *id, title, kind: Kind::Exported, props: Vec::new(), content: false }
             }
             Op::Append { id, .. } | Op::Write { id, .. } => {
                 let title = find(*id).map_or_else(|| format!("#{id}"), |r| r.get("title").unwrap_or_default());

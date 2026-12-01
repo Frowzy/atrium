@@ -86,6 +86,8 @@ pub enum Write {
     Delete,
     Create(String, Vec<(String, String)>, Option<String>),
     Append(String),
+    /// Copy the objects off this machine (to the attached USB stick).
+    Export,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -178,9 +180,9 @@ struct Parser {
     len: usize,
 }
 
-const KEYWORDS: [&str; 24] = [
+const KEYWORDS: [&str; 25] = [
     "where", "and", "sort", "asc", "desc", "limit", "in", "has", "missing", "set", "content", "update", "delete", "create",
-    "append", "table", "list", "grid", "count", "total", "group", "open", "read", "streak",
+    "append", "table", "list", "grid", "count", "total", "group", "open", "read", "streak", "export",
 ];
 
 impl Parser {
@@ -373,7 +375,7 @@ pub fn singular(t: &str) -> String {
 pub fn parse(src: &str) -> Result<Program, ParseError> {
     let toks = lex(src)?;
     let mut p = Parser { toks, pos: 0, len: src.len() };
-    let write_kw = ["update", "delete", "create", "append"].into_iter().find(|w| p.is_word(w));
+    let write_kw = ["update", "delete", "create", "append", "export"].into_iter().find(|w| p.is_word(w));
     let (query, write) = match write_kw {
         Some("update") => {
             p.pos += 1;
@@ -386,6 +388,10 @@ pub fn parse(src: &str) -> Result<Program, ParseError> {
         Some("delete") => {
             p.pos += 1;
             (p.query()?, Some(Write::Delete))
+        }
+        Some("export") => {
+            p.pos += 1;
+            (p.query()?, Some(Write::Export))
         }
         Some("create") => {
             p.pos += 1;

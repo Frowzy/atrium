@@ -84,7 +84,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         acts = pick(ORACLE[said], body.get("system", "")) if said in ORACLE else None
         if acts is not None and done < len(acts) and not acts[done].startswith(("unsupported", "undo", "@")):
             program = acts[done]
-            name = "vault_change" if program.split(" ")[0] in ("update", "delete", "create", "append") else "vault_query"
+            name = "vault_change" if program.split(" ")[0] in ("update", "delete", "create", "append", "export") else "vault_query"
             event("content_block_start", {"index": 1, "content_block": {"type": "tool_use", "id": f"toolu_mock{len(msgs)}",
                                                                          "name": name, "input": {}}})
             raw = json.dumps({"program": program})

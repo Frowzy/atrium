@@ -610,3 +610,21 @@ with a number attached.
 
 **What I'd do differently starting today:** run the real model from the first
 week, even on a budget. Every number here is an upper bound on Claude's part.
+
+### After M2.1: export, the first irreversible effect (Dec 2026)
+**What we learned**
+1. **The outbox pattern separates deciding from doing.** The shell decides
+   (mediation, the Seal, the journal), and the broker performs the effect and
+   reports back. The same split will serve e-mail and payments: only the
+   performer changes.
+2. **Irreversible effects need the Seal more than undoable ones do.** Exports
+   always ask, even for the person's own typed programs, and list every file.
+   This doubled Seal prompts in the benchmark, to 3 in 51 tasks, which is
+   still far below the habituation threshold.
+3. **Mocks drift from the protocol, too.** The mock routed `export` to the
+   read tool because its keyword list predated export. The broker refused
+   correctly, and the harness then waited on a chord with nothing pending.
+   Harness inputs should fail fast when the expected state isn't there.
+4. **Writing FAT against three independent oracles** (mkfs.fat, fsck.fat,
+   mtools) caught nothing. That was the point: the oracle-first habit from M0
+   made plumbing boring.

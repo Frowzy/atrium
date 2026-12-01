@@ -50,7 +50,7 @@ pub fn model(sh: &Shell, said: &str, answer: &str) -> Model {
             Some((what, why)) => format!("approve? {what} ({why})"),
             None => String::from("0 tasks"),
         },
-        timeline: sh.journal.entries.iter().map(|e| Mark { label: e.summary.clone(), undone: e.undone_by.is_some() }).collect(),
+        timeline: sh.journal.entries.iter().map(|e| Mark { label: e.summary.clone(), undone: e.undone_by.is_some(), external: e.class != shell::broker::Class::Local }).collect(),
         ..Default::default()
     }
 }

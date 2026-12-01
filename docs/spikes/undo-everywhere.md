@@ -98,4 +98,8 @@ Add a diff preview before any claim that it raises delegation.
 1. ~~A changeset request in vaultd, for true atomicity.~~ Done in M1.3.
 2. ~~A diff preview per entry.~~ Done in M1.5: History card per entry, Proposed card before approval, plus keyboard scrubbing with undo and redo.
 3. The human study above.
-4. External effects shown as "irreversible" in the timeline.
+4. ~~External effects shown as "irreversible" in the timeline.~~ Done in M2.1 with export:
+   - always through the Seal, with each file listed;
+   - journaled as external and marked "→" in the timeline;
+   - skipped by "undo" and refused in "history". This is the first case where
+     undo *cannot* help, and the Seal is the only safeguard.

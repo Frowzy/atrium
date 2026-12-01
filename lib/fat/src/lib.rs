@@ -1,6 +1,7 @@
-//! Read-only FAT12/16/32 with VFAT long file names, written from Microsoft's
-//! FAT specification (fatgen103). Atrium has no filesystem of its own; FAT is
+//! FAT12/16/32 with VFAT long file names, written from Microsoft's FAT
+//! specification (fatgen103). Atrium has no filesystem of its own; FAT is
 //! only an import/export codec for foreign media such as USB sticks.
+//! Reading is here; writing (export) is in `write.rs`.
 #![no_std]
 
 extern crate alloc;
@@ -17,12 +18,24 @@ pub enum Error {
     NotFat,
     Corrupt,
     TooLarge,
+    /// No room left on the volume (or in a fixed root directory).
+    Full,
 }
 
 pub trait Disk {
     /// Reads whole 512-byte sectors.
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), Error>;
 }
+
+/// A disk that can also be written (for export).
+pub trait DiskMut: Disk {
+    fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), Error>;
+    fn flush(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+mod write;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FatType {
@@ -68,6 +81,12 @@ pub struct Volume<D: Disk> {
     clusters: u32,
     root: Root,
     pub label: String,
+    /// Where the FATs are (in `bps` sectors), how many, and how big.
+    fat_start: u64,
+    nfats: u64,
+    fat_size: u64,
+    /// FAT32's FSInfo sector, if any.
+    fsinfo: Option<u64>,
 }
 
 fn le16(b: &[u8], o: usize) -> u16 {
@@ -160,7 +179,8 @@ impl<D: Disk> Volume<D> {
             _ => (Root::Fixed { sector: reserved + nfats * fat_size, count: root_sectors }, 43),
         };
         let label = String::from_utf8_lossy(&bs[label_at..label_at + 11]).trim_end().into();
-        Ok(Volume { disk, start, bps, spc, fat_type, fat, first_data, clusters, root, label })
+        let fsinfo = (fat_type == FatType::Fat32).then(|| le16(&bs, 48) as u64).filter(|s| *s != 0 && *s != 0xFFFF);
+        Ok(Volume { disk, start, bps, spc, fat_type, fat, first_data, clusters, root, label, fat_start: reserved, nfats, fat_size, fsinfo })
     }
 
     pub fn fat_type(&self) -> FatType {

@@ -3,20 +3,20 @@
 51 tasks over the 500-file corpus. Read bench/README.md before quoting any number: Claude's part is an **oracle** (the program a competent model would write), so Atrium's scores are upper bounds; times are **KLM-GOMS estimates** with an **assumed** 3.0 s per model call.
 
 Import strategies:
-- **v1 heuristics**: 500 files in 26 ms → 135 receipts, 120 photos, 115 documents, 110 notes, 20 pdfs.
+- **v1 heuristics**: 500 files in 24 ms → 135 receipts, 120 photos, 115 documents, 110 notes, 20 pdfs.
 - **v2 tolerant heuristics**: 500 files in 30 ms → 200 receipts, 120 photos, 110 notes, 50 documents, 20 statements.
-- **oracle enrichment (ceiling)**: 500 files in 37 ms → 220 receipts, 120 notes, 100 photos, 40 documents, 20 statements.
+- **oracle enrichment (ceiling)**: 500 files in 32 ms → 220 receipts, 120 notes, 100 photos, 40 documents, 20 statements.
 
 ## Summary
 
 | | tasks done right | median time (s) | mean steps | mean keystrokes | model calls | Seal prompts | undo restores exactly |
 |---|---|---|---|---|---|---|---|
 | Folder-and-apps baseline (modelled) | 33/51 (0 unsupported) | 31.6 | 24.7 | 101 | — | — | n/a |
-| Atrium, v1 heuristics | 28/51 (3 unsupported) | 16.3 | 1.4 | 38 | 47 | 2 | 10/10 |
-| Atrium, v2 tolerant heuristics | 34/51 (3 unsupported) | 16.3 | 1.4 | 38 | 47 | 2 | 10/10 |
-| Atrium, oracle enrichment (ceiling) | 47/51 (2 unsupported) | 16.3 | 1.3 | 38 | 48 | 2 | 10/10 |
+| Atrium, v1 heuristics | 28/51 (2 unsupported) | 16.3 | 1.4 | 38 | 48 | 3 | 10/10 |
+| Atrium, v2 tolerant heuristics | 34/51 (2 unsupported) | 16.3 | 1.4 | 38 | 48 | 3 | 10/10 |
+| Atrium, oracle enrichment (ceiling) | 48/51 (1 unsupported) | 16.3 | 1.4 | 38 | 49 | 3 | 10/10 |
 
-Atrium, v1 heuristics: 8 of 48 supported tasks were answered on the machine with no model call (Reflex, lenses, the editor, the timeline).
+Atrium, v1 heuristics: 8 of 49 supported tasks were answered on the machine with no model call (Reflex, lenses, the editor, the timeline).
 
 ### Done right, by category
 
@@ -29,13 +29,13 @@ Atrium, v1 heuristics: 8 of 48 supported tasks were answered on the machine with
 | organise | 8 | 6 | 5 | 5 | 7 |
 | recover | 4 | 3 | 4 | 4 | 4 |
 | reflex | 3 | 1 | 0 | 1 | 3 |
-| share | 2 | 1 | 0 | 0 | 0 |
+| share | 2 | 1 | 0 | 0 | 1 |
 | track | 3 | 3 | 3 | 3 | 3 |
 | workstream | 2 | 1 | 2 | 2 | 2 |
 
 ### What went back to the model
 
-Across all read programs (first import strategy), tool results totalled **7.1 KB** of summaries; returning every selected row as JSON, as a conventional function-call API would, totals **161.7 KB** (23× more).
+Across all read programs (first import strategy), tool results totalled **7.3 KB** of summaries; returning every selected row as JSON, as a conventional function-call API would, totals **161.7 KB** (22× more).
 
 ### Latency sensitivity (median seconds, tasks both sides support)
 
@@ -99,7 +99,7 @@ Across all read programs (first import strategy), tool results totalled **7.1 KB
 | R01 reflex | my bakery receipts from this year | ✗ 100%/71% 65 19 | ✗ 100%/14% 12 | ✗ 100%/71% 12 | ✓ 100%/100% 12 |
 | R02 reflex | show last summer's receipts as a table | ✗ 100%/83% 7 2 | ✗ 87%/65% 14 (€775.53 off) | ✗ 100%/83% 14 (€554.30 off) | ✓ 100%/100% 14 |
 | R03 reflex | receipts for taxis this year | ✓ 100%/100% 51 15 | ✗ 89%/89% 14 | ✓ 100%/100% 14 | ✓ 100%/100% 14 |
-| E01 share | put the 2025 receipts on my USB stick for the accountant | ✗ 100%/75% 177 107 | — no export to removable media in M1 | — no export to removable media in M1 | — no export to removable media in M1 |
+| E01 share | put the 2025 receipts on my USB stick for the accountant | ✗ 100%/75% 177 107 | ✗ 88%/59% 24 | ✗ 100%/93% 24 | ✓ 100%/100% 24 |
 | E02 share | e-mail the April 2026 statement to my accountant | ✓ 100%/100% 31 7 | — no e-mail in M1 (needs connectors and the Seal's external class) | — no e-mail in M1 (needs connectors and the Seal's external class) | — no e-mail in M1 (needs connectors and the Seal's external class) |
 
 Notes:

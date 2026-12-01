@@ -106,6 +106,10 @@ pub fn materialize(op: &Op, current: Option<(&str, &Props, &[u8])>) -> Put {
         (Op::Write { id, content, .. }, Some((ty, props, _))) => {
             Put { id: Some(*id), ty: ty.into(), props: props.clone(), content: content.as_bytes().to_vec(), deleted: false }
         }
+        // Exports never change the Vault (vaultstore refuses them).
+        (Op::Export { id }, Some((ty, props, content))) => {
+            Put { id: Some(*id), ty: ty.into(), props: props.clone(), content: content.to_vec(), deleted: false }
+        }
         (_, None) => Put { id: None, ty: String::new(), props: Props::new(), content: Vec::new(), deleted: false },
     }
 }
@@ -161,6 +165,10 @@ pub enum Outcome {
     Unchanged(String),
     /// Now working in another workstream.
     Switched { name: String, created: bool },
+    /// Approved and handed to whoever performs it (see [`Shell::outbox`]).
+    Sending { summary: String, objects: usize },
+    /// Done, off this machine, recorded in the journal as external.
+    Sent { summary: String, objects: usize },
     Error(String),
 }
 
@@ -181,12 +189,24 @@ impl Outcome {
             }
             Outcome::Unchanged(why) => String::from(why.as_str()),
             Outcome::Switched { name, created } => format!("{} workstream “{name}”.", if *created { "Started" } else { "Switched to" }),
+            Outcome::Sending { summary, .. } => format!("Approved: {summary}. Copying now."),
+            Outcome::Sent { summary, objects } => format!("Done: {summary} ({objects} copied). This left the machine and can't be undone."),
             Outcome::Error(e) => format!("Error: {e}"),
         }
     }
     pub fn is_error(&self) -> bool {
         matches!(self, Outcome::Error(_) | Outcome::Denied(_))
     }
+}
+
+/// An approved external effect, waiting for the broker to perform it.
+#[derive(Clone, Debug)]
+pub struct Outbound {
+    pub cause: String,
+    pub summary: String,
+    pub ids: Vec<u64>,
+    pub agent: String,
+    pub time: u64,
 }
 
 struct Pending {
@@ -209,6 +229,9 @@ pub struct Shell {
     pub editing: Option<editor::Editor>,
     /// Scrubbing the timeline: the selected journal entry.
     pub scrub: Option<usize>,
+    /// Approved external effects waiting to be performed by the broker
+    /// (which then reports back with [`Shell::sent`]).
+    pub outbox: Vec<Outbound>,
     pending: Option<Pending>,
     seq: u32,
 }
@@ -223,6 +246,7 @@ impl Shell {
             tainted: false,
             editing: None,
             scrub: None,
+            outbox: Vec::new(),
             pending: None,
             seq: 0,
         }
@@ -371,7 +395,17 @@ impl Shell {
         };
         let types: Vec<&str> = cs.types(&rows);
         let tainted = tainted || self.tainted;
-        let decision = if agent == "person" { Decision::Auto } else { broker::mediate(&cs, &types, &self.delegation, tainted, time) };
+        let decision = if cs.exports() > 0 {
+            // Anything leaving the machine always goes through the Seal.
+            if cs.exports() != cs.objects() {
+                return Outcome::Error(String::from("an export can't be combined with changes"));
+            }
+            Decision::Ask(format!("copies {} thing{} off this machine; this can't be undone", cs.exports(), if cs.exports() == 1 { "" } else { "s" }))
+        } else if agent == "person" {
+            Decision::Auto
+        } else {
+            broker::mediate(&cs, &types, &self.delegation, tainted, time)
+        };
         match decision {
             Decision::Deny(why) => Outcome::Denied(why),
             Decision::Ask(reason) => {
@@ -588,8 +622,34 @@ impl Shell {
     /// The person approved the pending change in the Seal.
     pub fn approve(&mut self, store: &mut dyn Store, time: u64) -> Outcome {
         match self.pending.take() {
+            Some(p) if p.cs.exports() > 0 => {
+                let ids: Vec<u64> = p.cs.ops.iter().filter_map(|o| if let Op::Export { id } = o { Some(*id) } else { None }).collect();
+                let out = Outcome::Sending { summary: p.cs.summary.clone(), objects: ids.len() };
+                let cause = self.next_cause("x");
+                self.outbox.push(Outbound { cause, summary: p.cs.summary, ids, agent: p.agent, time });
+                out
+            }
             Some(p) => self.apply(store, p.cs, &p.agent, "approved in the Seal", time),
             None => Outcome::Error(String::from("nothing is waiting for approval")),
+        }
+    }
+
+    /// The broker performed an external effect from the outbox: record it
+    /// in the journal as external (never undoable), or report the failure.
+    pub fn sent(&mut self, store: &mut dyn Store, out: Outbound, result: Result<usize, String>) -> Outcome {
+        match result {
+            Ok(n) => {
+                let mut e = self.entry(out.cause, &out.agent, out.summary.clone(), n, "approved in the Seal", out.time);
+                e.class = Class::External;
+                match store.record(&e) {
+                    Ok(()) => {
+                        self.journal.push(e);
+                        Outcome::Sent { summary: out.summary, objects: n }
+                    }
+                    Err(err) => Outcome::Error(format!("copied, but the journal could not record it: {err}")),
+                }
+            }
+            Err(e) => Outcome::Error(format!("the copy failed: {e}")),
         }
     }
 
@@ -604,6 +664,9 @@ impl Shell {
             None => self.journal.last_undoable(),
         };
         let Some(target) = target.cloned() else { return Outcome::Error(String::from("there is nothing to undo")) };
+        if target.class != Class::Local {
+            return Outcome::Error(format!("“{}” left this machine: it can't be undone", target.summary));
+        }
         let new_cause = self.next_cause("undo");
         let mut effect = self.entry(new_cause.clone(), "person", format!("undo: {}", target.summary), target.objects, "by the person", time);
         effect.intent = target.intent.clone();
@@ -704,6 +767,8 @@ pub fn result_line(out: &Outcome, rows: &[Row]) -> String {
         Outcome::Denied(_) => String::from("denied"),
         Outcome::Unchanged(_) => String::from("unchanged"),
         Outcome::Switched { name, created } => format!("workstream {name}{}", if *created { " (new)" } else { "" }),
+        Outcome::Sending { objects, .. } => format!("sending n={objects}"),
+        Outcome::Sent { objects, .. } => format!("sent n={objects}"),
         Outcome::Error(_) => String::from("error"),
     }
 }

@@ -19,7 +19,8 @@
 //!   --interactive     keep running until QEMU exits (no expectations)
 //!   --mock            serve a local mock of the Messages API and point Atrium at it
 //!   --fresh-vault     start with an empty Vault disk (it persists across runs otherwise)
-//!   --media           attach a read-only FAT disk with a 500-file test corpus (USB stand-in)
+//!   --media           attach a writable FAT16 stick image holding the 500-file test corpus
+//!                     (rebuilt each run with mkfs.fat and mcopy; exports land on it)
 //!   --smp N, --mem SIZE, --net, --ca-file PATH
 //!   --api-key-file PATH | --api-key-env VAR   pass a Claude API key via fw_cfg (dev only)
 
@@ -307,6 +308,22 @@ fn start_mock(o: &mut RunOptions) -> Result<Child, String> {
     Ok(child)
 }
 
+/// Builds a fresh, writable FAT16 "USB stick" image holding the corpus, with
+/// the host's mkfs.fat and mcopy (modification times preserved).
+pub fn stick_image(corpus: &Path) -> Result<PathBuf, String> {
+    let img = root().join("target/media.img");
+    let _ = fs::remove_file(&img);
+    let ok = |c: &mut Command, what: &str| -> Result<(), String> {
+        let out = c.env("MTOOLS_SKIP_CHECK", "1").env("LC_ALL", "C.UTF-8").output().map_err(|e| format!("{what}: {e}"))?;
+        if out.status.success() { Ok(()) } else { Err(format!("{what}: {}", String::from_utf8_lossy(&out.stderr))) }
+    };
+    ok(Command::new("mkfs.fat").args(["-C", "-F", "16", "-n", "ATRIUM-USB"]).arg(&img).arg("65536"), "mkfs.fat")?;
+    let mut entries: Vec<PathBuf> = fs::read_dir(corpus).map_err(|e| e.to_string())?.map(|e| e.unwrap().path()).collect();
+    entries.sort();
+    ok(Command::new("mcopy").args(["-s", "-m", "-i"]).arg(&img).args(&entries).arg("::/"), "mcopy")?;
+    Ok(img)
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut o = parse_run(args)?;
     let mut mock = if o.mock { Some(start_mock(&mut o)?) } else { None };
@@ -358,8 +375,9 @@ fn run_qemu(o: &RunOptions) -> Result<(), String> {
     if o.media {
         let media = root().join("target/media");
         let n = corpus::build(&media)?;
-        println!("  media: {n}-file corpus in {}", media.display());
-        cmd.args(["-drive", &format!("if=none,id=media,format=raw,readonly=on,file=fat:{}", media.display())]);
+        let img = stick_image(&media)?;
+        println!("  media: {n}-file corpus on a FAT16 stick image {}", img.display());
+        cmd.args(["-drive", &format!("if=none,id=media,format=raw,file={}", img.display())]);
         cmd.args(["-device", "virtio-blk-pci,drive=media,disable-legacy=on,serial=atrium-import,addr=0x9"]);
     }
     for (name, path) in &o.fw_cfg {

@@ -64,6 +64,8 @@ pub struct Table {
 pub struct Mark {
     pub label: String,
     pub undone: bool,
+    /// It left the machine: recorded, but it can't be undone.
+    pub external: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -432,7 +434,7 @@ fn draw_seal(model: &Model, fonts: &mut Fonts, s: &mut Surface, l: &Layout) {
         if m.label.chars().count() > max {
             label.push('…');
         }
-        let text = alloc::format!("{} {label}", if m.undone { '←' } else { '•' });
+        let text = alloc::format!("{} {label}", if m.external { '→' } else if m.undone { '←' } else { '•' });
         let w = fonts.small.text_width(&text) + 2 * adv;
         if rx - w < gx + 30 * adv {
             break;

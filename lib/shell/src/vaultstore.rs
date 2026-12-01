@@ -94,9 +94,12 @@ pub fn apply_ops<D: BlockDevice>(v: &mut Vault<D>, cs: &Changeset, actor: &str, 
         }
     }
     for op in &cs.ops {
+        if matches!(op, Op::Export { .. }) {
+            return Err(String::from("an export is not a change to the Vault"));
+        }
         let put = match op {
             Op::Create { .. } => materialize(op, None),
-            Op::Set { id, .. } | Op::Delete { id, .. } | Op::Append { id, .. } | Op::Write { id, .. } => {
+            Op::Set { id, .. } | Op::Delete { id, .. } | Op::Append { id, .. } | Op::Write { id, .. } | Op::Export { id } => {
                 let (meta, content) = v.get(*id, None).map_err(err)?;
                 materialize(op, Some((&meta.ty, &meta.props, &content)))
             }

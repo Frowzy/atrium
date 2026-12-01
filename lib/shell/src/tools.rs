@@ -15,6 +15,7 @@ Programs (one per tool call):
   update <query> set k=v[, k=v]   |   delete <query>
   create <type> set k=v[, k=v] [content \"text\"]   |   append <query> \"text\"
   Several changes separated by ; are applied (and undone) together as one change.
+  export <query>: copy objects to the attached USB stick. Always needs the person's approval; can't be undone.
 Types are names like receipt, note, photo (plurals ok) or * for any type.
 Conditions: key = v, != v, ~ v (contains, case-insensitive, alternatives with |), !~ v, < <= > >= v,
   key in A..B (inclusive, by prefix: date in 2026-06..2026-08 is June to August), key in 2026-07, has key, missing key.

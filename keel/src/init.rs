@@ -5,7 +5,7 @@
 //!   conductor → "ui" → glass ← framebuffer
 //!   warden    → "seal" → glass        (only the broker draws the Seal and canvas)
 //!   inputd    → "chord" → warden      (the consent chord bypasses the conductor)
-//!   warden    ↔ vaultd "client0"; conductor ↔ warden "shell"
+//!   warden    ↔ vaultd "client0"; conductor ↔ warden "shell"; warden → mediad "export"
 //!   netd      ← virtio-net device (checkpoint 3)
 
 use crate::kprintln;
@@ -60,6 +60,7 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
     let (seal_glass, seal_warden) = channel_handles();
     let (chord_driver, chord_warden) = channel_handles();
     let (shell_warden, shell_conductor) = channel_handles();
+    let (export_warden, export_mediad) = channel_handles();
     let (events_driver, events_conductor) = channel_handles();
     let (sockets_netd, sockets_conductor) = channel_handles();
     let (vault_server, vault_warden) = channel_handles();
@@ -101,12 +102,13 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
             start_one(&bundle, "vaultd", vec![("device", dev), ("client0", vault_server), ("client1", vault_server_media)], vec![]);
             // The broker is the only holder of the Vault channel the shell
             // uses; the conductor gets a channel to the broker instead.
-            start_one(
-                &bundle,
-                "warden",
-                vec![("vault", vault_warden), ("seal", seal_warden), ("chord", chord_warden), ("shell", shell_warden)],
-                vec![],
-            );
+            let mut warden = vec![("vault", vault_warden), ("seal", seal_warden), ("chord", chord_warden), ("shell", shell_warden)];
+            // Exports to the stick are external effects: only the broker,
+            // after the Seal, can ask mediad for them.
+            if disks.len() > 1 {
+                warden.push(("media", export_warden));
+            }
+            start_one(&bundle, "warden", warden, vec![]);
             conductor_handles.push(("warden", shell_conductor));
             true
         }
@@ -119,7 +121,7 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
     // mediad: a second disk stands in for removable media (a USB stick).
     if have_vault {
         if let Some(dev) = disks.get(1).and_then(|d| device_handle(d)) {
-            start_one(&bundle, "mediad", vec![("device", dev), ("vault", vault_media), ("events", media_events)], vec![]);
+            start_one(&bundle, "mediad", vec![("device", dev), ("vault", vault_media), ("events", media_events), ("export", export_mediad)], vec![]);
             conductor_handles.push(("media", media_conductor));
         }
     }

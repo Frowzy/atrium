@@ -19,6 +19,9 @@ pub enum Op {
     Append { id: u64, version: u32, text: String },
     /// Replace an object's text content (a save from the editor).
     Write { id: u64, version: u32, content: String },
+    /// Copy the object off this machine. Not a change to the Vault: an
+    /// external effect, which can't be undone.
+    Export { id: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +37,10 @@ impl Changeset {
     }
     pub fn deletes(&self) -> usize {
         self.ops.iter().filter(|o| matches!(o, Op::Delete { .. })).count()
+    }
+    /// How many objects this copies off the machine.
+    pub fn exports(&self) -> usize {
+        self.ops.iter().filter(|o| matches!(o, Op::Export { .. })).count()
     }
     pub fn creates(&self) -> usize {
         self.ops.iter().filter(|o| matches!(o, Op::Create { .. })).count()
@@ -56,7 +63,7 @@ impl Changeset {
         for o in &self.ops {
             let t = match o {
                 Op::Create { ty, .. } => Some(ty.as_str()),
-                Op::Set { id, .. } | Op::Delete { id, .. } | Op::Append { id, .. } | Op::Write { id, .. } => {
+                Op::Set { id, .. } | Op::Delete { id, .. } | Op::Append { id, .. } | Op::Write { id, .. } | Op::Export { id } => {
                     rows.iter().find(|r| r.id == *id).map(|r| r.ty.as_str())
                 }
             };
@@ -94,6 +101,10 @@ pub fn plan(p: &Program, src: &str, selected: &[&Row]) -> Option<Changeset> {
                 format!("create a {ty} ({})", sets.join(", ")),
             )
         }
+        Write::Export => (
+            selected.iter().map(|r| Op::Export { id: r.id }).collect(),
+            format!("copy {n} {} to the USB stick", crate::plural(ty, n)),
+        ),
         Write::Append(text) => (
             selected.iter().take(1).map(|r| Op::Append { id: r.id, version: r.version, text: text.clone() }).collect(),
             match selected.first() {
@@ -116,11 +127,11 @@ pub fn merge(parts: Vec<Changeset>, src: &str) -> Result<Changeset, String> {
         summaries.push(cs.summary);
         for op in cs.ops {
             let id = match &op {
-                Op::Set { id, .. } | Op::Delete { id, .. } | Op::Append { id, .. } | Op::Write { id, .. } => Some(*id),
+                Op::Set { id, .. } | Op::Delete { id, .. } | Op::Append { id, .. } | Op::Write { id, .. } | Op::Export { id } => Some(*id),
                 Op::Create { .. } => None,
             };
             let existing = id.and_then(|id| {
-                ops.iter_mut().find(|o| matches!(o, Op::Set { id: i, .. } | Op::Delete { id: i, .. } | Op::Append { id: i, .. } | Op::Write { id: i, .. } if *i == id))
+                ops.iter_mut().find(|o| matches!(o, Op::Set { id: i, .. } | Op::Delete { id: i, .. } | Op::Append { id: i, .. } | Op::Write { id: i, .. } | Op::Export { id: i } if *i == id))
             });
             match (existing, op) {
                 (None, op) => ops.push(op),
