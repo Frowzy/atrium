@@ -46,6 +46,10 @@ pub struct Card {
     pub title: String,
     pub rows: Vec<(String, String)>,
     pub table: Option<Table>,
+    /// A kept lens (drawn with a marker).
+    pub pinned: bool,
+    /// The editor's caret (line, column) in a one-column text card.
+    pub caret: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -271,11 +275,17 @@ fn draw_canvas(model: &Model, fonts: &mut Fonts, s: &mut Surface, l: &Layout) {
         s.fill_round_rect(r, u / 2, theme::CARD);
         s.stroke_round_rect(r, u / 2, 1, theme::RULE);
         let mut ty = r.y + u / 2;
+        if card.pinned {
+            s.fill_rect(Rect::new(r.x + u / 3, r.y + u / 2, 3, fonts.small.cell_height()), theme::ACCENT);
+        }
+        if card.caret.is_some() {
+            s.stroke_round_rect(r, u / 2, 2, theme::ACCENT);
+        }
         fonts.small_bold.draw_text(s, r.x + u, ty, &card.title, theme::ACCENT);
         ty += fonts.small.cell_height() * 3 / 2;
         let sh = fonts.small.cell_height() * 5 / 4;
         if let Some(t) = &card.table {
-            draw_table(t, fonts, s, r, ty, u, sh);
+            draw_table(t, fonts, s, r, ty, u, sh, card.caret);
         } else {
             let key_w = card.rows.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0) as i32 + 2;
             for (k, v) in &card.rows {
@@ -293,10 +303,12 @@ fn draw_canvas(model: &Model, fonts: &mut Fonts, s: &mut Surface, l: &Layout) {
 }
 
 fn col_widths(t: &Table) -> Vec<usize> {
+    // Text (one column) gets room; tables keep columns narrow.
+    let cap = if t.cols.len() == 1 { 64 } else { 28 };
     t.cols
         .iter()
         .enumerate()
-        .map(|(i, c)| t.rows.iter().map(|r| r.get(i).map_or(0, |v| v.chars().count())).max().unwrap_or(0).max(c.chars().count()).min(28))
+        .map(|(i, c)| t.rows.iter().map(|r| r.get(i).map_or(0, |v| v.chars().count())).max().unwrap_or(0).max(c.chars().count()).min(cap))
         .collect()
 }
 
@@ -312,7 +324,8 @@ fn card_width(card: &Card, fonts: &Fonts, u: i32) -> i32 {
     chars as i32 * adv + 2 * u
 }
 
-fn draw_table(t: &Table, fonts: &mut Fonts, s: &mut Surface, r: Rect, mut ty: i32, u: i32, sh: i32) {
+#[allow(clippy::too_many_arguments)]
+fn draw_table(t: &Table, fonts: &mut Fonts, s: &mut Surface, r: Rect, mut ty: i32, u: i32, sh: i32, caret: Option<(usize, usize)>) {
     let adv = fonts.small.advance();
     let widths = col_widths(t);
     let draw_row = |fonts: &mut Fonts, s: &mut Surface, cells: &[String], ty: i32, bold: bool| {
@@ -332,8 +345,13 @@ fn draw_table(t: &Table, fonts: &mut Fonts, s: &mut Surface, r: Rect, mut ty: i3
     s.fill_rect(Rect::new(r.x + u, ty - sh / 6, r.w - 2 * u, 1), theme::RULE);
     let room = ((r.bottom() - ty - sh * if t.footer.is_some() { 2 } else { 1 }) / sh).max(1) as usize;
     let shown = if t.rows.len() > room { room - 1 } else { t.rows.len() };
-    for row in t.rows.iter().take(shown) {
+    // While editing, scroll so the caret's line is visible.
+    let first = caret.map_or(0, |(row, _)| (row + 1).saturating_sub(shown));
+    for (i, row) in t.rows.iter().enumerate().skip(first).take(shown) {
         draw_row(fonts, s, row, ty, false);
+        if let Some((_, cc)) = caret.filter(|(cr, _)| *cr == i) {
+            s.fill_rect(Rect::new(r.x + u + cc.min(widths[0]) as i32 * adv, ty + 1, 2, fonts.small.cell_height() - 2), theme::ACCENT);
+        }
         ty += sh;
     }
     if shown < t.rows.len() {
@@ -347,8 +365,9 @@ fn draw_table(t: &Table, fonts: &mut Fonts, s: &mut Surface, r: Rect, mut ty: i3
 
 fn card_height(card: &Card, fonts: &Fonts, l: &Layout) -> i32 {
     let sh = fonts.small.cell_height();
+    // Tables: header, rows, footer, and a spare line ("… more" or the caret's).
     let lines = match &card.table {
-        Some(t) => t.rows.len() as i32 + 1 + t.footer.is_some() as i32,
+        Some(t) => t.rows.len() as i32 + 2 + t.footer.is_some() as i32,
         None => card.rows.len() as i32,
     };
     l.unit + sh * 3 / 2 + lines * sh * 5 / 4

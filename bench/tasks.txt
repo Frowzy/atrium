@@ -13,13 +13,18 @@
 #   truth:   the right answer, as a query over the ground-truth manifest.
 #   score:   set | total amount | count | open | state PROGRAM |
 #            content PROGRAM ~ "TEXT" | exists PROGRAM = N (or > N) |
-#            rows N (the final view shows N objects)       (all must pass)
+#            rows N (the final view shows N objects) | cell TEXT (a table
+#            cell equals TEXT)                              (all must pass)
 #   base:    the folder-and-apps strategy, modelled with KLM-GOMS (bench.rs):
 #            go DIR[, DIR/*] · search TERM (name + content, like Spotlight) ·
 #            filter-name W · scan · names · thumbs · open · pick · sheet FIELDS ·
 #            sum · count · count-names · group · tag · delete · rename ·
-#            edit N · create N · app · export · mail · trash (delete a folder)
-#   setup:   a program the person ran before the task (each is one change).
+#            edit N · create N · app · export · mail · trash (delete a folder) ·
+#            like TASK (a sheet saved by that earlier task: what it held then)
+#   setup:   a program the person ran before the task (each is one change or view).
+#   @reflex: the request is answered on the machine (no model): keep this,
+#            open/unpin a lens, undo. @edit TEXT: the person presses Tab, types
+#            TEXT in the opened note, and presses Esc (the in-place editor).
 #   recover: yes = also check that undo restores the exact prior state.
 #
 # Today is 2026-12-01, so "last summer" is June–August 2026.
@@ -271,9 +276,10 @@ base: go Downloads; filter-name "(1)"; names; delete
 
 [W06] organise
 say: give my untitled notes proper titles based on what they say
-atrium: unsupported: needs a different value per object; the language has no per-object update and the model never sees all twenty notes
+atrium: note where title ~ untitled sort title | read ;; update note where path = "Notes/Untitled 1.md" set title="Workout log May 2026"; update note where path = "Notes/Untitled 2.md" set title="Bike lights idea"; update note where path = "Notes/Untitled 3.md" set title="Bike lights idea (2)"; update note where path = "Notes/Untitled 4.md" set title="Middlemarch reading notes"; update note where path = "Notes/Untitled 5.md" set title="Middlemarch reading notes (2)"; update note where path = "Notes/Untitled 6.md" set title="Workout log August 2025"; update note where path = "Notes/Untitled 7.md" set title="Tomatoes and basil planting"; update note where path = "Notes/Untitled 8.md" set title="Gödel, Escher, Bach notes"; update note where path = "Notes/Untitled 9.md" set title="Gödel, Escher, Bach notes (2)"; update note where path = "Notes/Untitled 10.md" set title="Runner beans planting"; update note where path = "Notes/Untitled 11.md" set title="Gödel, Escher, Bach chapter 3"; update note where path = "Notes/Untitled 12.md" set title="The Overstory chapter 3"; update note where path = "Notes/Untitled 13.md" set title="Garlic planting"; update note where path = "Notes/Untitled 14.md" set title="Garlic planting (2)"; update note where path = "Notes/Untitled 15.md" set title="Alps trip plan"; update note where path = "Notes/Untitled 16.md" set title="Tomatoes and basil, watering every 2 days"; update note where path = "Notes/Untitled 17.md" set title="Budget check July 2025"; update note where path = "Notes/Untitled 18.md" set title="The Overstory first impressions"; update note where path = "Notes/Untitled 19.md" set title="Lisbon photo book idea"; update note where path = "Notes/Untitled 20.md" set title="Gödel, Escher, Bach chapter 3 (2)"
 truth: note where path ~ untitled
-score: set
+score: exists note where title ~ untitled = 0
+recover: yes
 base: go Notes; filter-name untitled; open; rename
 
 [W07] organise
@@ -302,6 +308,54 @@ atrium: habit where name = workout and when in 2026-11-29..2026-12-05 sort date 
 truth: habit
 score: rows 2
 base: search habits; pick
+
+[W08] organise
+say: open my Garden 4 note
+atrium: note where title = "Garden 4" | open ;; @edit Water the tomatoes daily.
+truth: note where path = "Notes/Garden 4.md"
+score: content note where title = "Garden 4" ~ "Water the tomatoes daily."
+recover: yes
+base: go Notes; filter-name "garden 4"; pick; edit 26
+
+## Lenses (kept views)
+
+[L01] lens
+say: keep this as Summer receipts
+setup: receipt where when in 2026-06..2026-08 and missing duplicate_of sort date | table date merchant amount | total amount
+atrium: @reflex
+truth: receipt where date in 2026-06..2026-08 and missing dup_of
+score: exists lens where title = "Summer receipts" = 1
+recover: yes
+base: app; create 15
+
+[L02] lens
+say: open Summer receipts
+setup: create lens set title="Summer receipts", program="receipt where when in 2026-06..2026-08 and missing duplicate_of sort date | table date merchant amount | total amount", pinned=yes
+atrium: @reflex
+truth: receipt where date in 2026-06..2026-08 and missing dup_of
+score: set
+score: total amount
+base: search "summer receipts"; like G01
+
+[L03] lens
+say: add a category column to my Summer receipts
+setup: create lens set title="Summer receipts", program="receipt where when in 2026-06..2026-08 and missing duplicate_of sort date | table date merchant amount | total amount", pinned=yes
+atrium: update lens where title = "Summer receipts" set program="receipt where when in 2026-06..2026-08 and missing duplicate_of sort date | table date merchant amount category | total amount"
+truth: receipt where date in 2026-06..2026-08 and missing dup_of
+score: exists lens where program ~ category > 0
+recover: yes
+base: app; like G01; edit 10; sheet category
+
+[T03] track
+say: how is my workout streak going?
+setup: create habit set name=workout, date=2026-11-25, detail="run 3 km"
+setup: create habit set name=workout, date=2026-11-28, detail="swim 1 km"
+setup: create habit set name=workout, date=2026-11-29, detail="run 5 km"
+setup: create habit set name=workout, date=2026-11-30, detail="cycle 20 km"
+atrium: habit where name = workout | group name streak date
+truth: habit
+score: cell 3 days
+base: search habits; pick; scan
 
 ## Recover
 

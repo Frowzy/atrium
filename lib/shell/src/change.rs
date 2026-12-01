@@ -17,6 +17,8 @@ pub enum Op {
     Create { ty: String, props: Vec<(String, String)>, content: String },
     /// Append a paragraph to an object's text content.
     Append { id: u64, version: u32, text: String },
+    /// Replace an object's text content (a save from the editor).
+    Write { id: u64, version: u32, content: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,7 +56,9 @@ impl Changeset {
         for o in &self.ops {
             let t = match o {
                 Op::Create { ty, .. } => Some(ty.as_str()),
-                Op::Set { id, .. } | Op::Delete { id, .. } | Op::Append { id, .. } => rows.iter().find(|r| r.id == *id).map(|r| r.ty.as_str()),
+                Op::Set { id, .. } | Op::Delete { id, .. } | Op::Append { id, .. } | Op::Write { id, .. } => {
+                    rows.iter().find(|r| r.id == *id).map(|r| r.ty.as_str())
+                }
             };
             if let Some(t) = t {
                 if !out.contains(&t) {
@@ -99,4 +103,43 @@ pub fn plan(p: &Program, src: &str, selected: &[&Row]) -> Option<Changeset> {
         ),
     };
     Some(Changeset { program: src.into(), summary, ops })
+}
+
+/// Merges the changesets of a multi-statement program into one, so they are
+/// mediated together and applied (and undone) as one step. Setting values
+/// on the same object twice merges the values; anything else touching one
+/// object twice is refused.
+pub fn merge(parts: Vec<Changeset>, src: &str) -> Result<Changeset, String> {
+    let mut ops: Vec<Op> = Vec::new();
+    let mut summaries = Vec::new();
+    for cs in parts {
+        summaries.push(cs.summary);
+        for op in cs.ops {
+            let id = match &op {
+                Op::Set { id, .. } | Op::Delete { id, .. } | Op::Append { id, .. } | Op::Write { id, .. } => Some(*id),
+                Op::Create { .. } => None,
+            };
+            let existing = id.and_then(|id| {
+                ops.iter_mut().find(|o| matches!(o, Op::Set { id: i, .. } | Op::Delete { id: i, .. } | Op::Append { id: i, .. } | Op::Write { id: i, .. } if *i == id))
+            });
+            match (existing, op) {
+                (None, op) => ops.push(op),
+                (Some(Op::Set { props, .. }), Op::Set { props: more, .. }) => {
+                    for (k, v) in more {
+                        match props.iter_mut().find(|(pk, _)| *pk == k) {
+                            Some((_, pv)) => *pv = v,
+                            None => props.push((k, v)),
+                        }
+                    }
+                }
+                (Some(_), _) => return Err(String::from("two statements change the same object in different ways; split them")),
+            }
+        }
+    }
+    let summary = if summaries.len() > 3 {
+        format!("{} changes ({}; …)", summaries.len(), summaries[..2].join("; "))
+    } else {
+        summaries.join("; ")
+    };
+    Ok(Changeset { program: src.into(), summary, ops })
 }

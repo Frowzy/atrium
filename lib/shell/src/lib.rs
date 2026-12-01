@@ -11,6 +11,7 @@ extern crate alloc;
 
 pub mod broker;
 pub mod change;
+pub mod editor;
 pub mod query;
 pub mod reflex;
 pub mod tools;
@@ -100,6 +101,9 @@ pub fn materialize(op: &Op, current: Option<(&str, &Props, &[u8])>) -> Put {
             c.push(b'\n');
             Put { id: Some(*id), ty: ty.into(), props: props.clone(), content: c, deleted: false }
         }
+        (Op::Write { id, content, .. }, Some((ty, props, _))) => {
+            Put { id: Some(*id), ty: ty.into(), props: props.clone(), content: content.as_bytes().to_vec(), deleted: false }
+        }
         (_, None) => Put { id: None, ty: String::new(), props: Props::new(), content: Vec::new(), deleted: false },
     }
 }
@@ -146,6 +150,8 @@ pub enum Outcome {
     NeedsApproval { summary: String, reason: String },
     Denied(String),
     Undone { cause: String, summary: String, reverted: u32, conflicts: u32 },
+    /// Nothing changed (e.g. the editor closed without edits).
+    Unchanged(String),
     Error(String),
 }
 
@@ -164,6 +170,7 @@ impl Outcome {
             Outcome::Undone { summary, reverted, conflicts, .. } => {
                 format!("Undid “{summary}”: {reverted} object(s) restored, {conflicts} left alone because they changed later.")
             }
+            Outcome::Unchanged(why) => String::from(why.as_str()),
             Outcome::Error(e) => format!("Error: {e}"),
         }
     }
@@ -189,6 +196,8 @@ pub struct Shell {
     /// External content reached the model this turn (see [`is_external`]):
     /// changes proposed now need the person's approval.
     pub tainted: bool,
+    /// The text object being edited on the canvas, if any.
+    pub editing: Option<editor::Editor>,
     pending: Option<Pending>,
     seq: u32,
 }
@@ -202,6 +211,7 @@ impl Shell {
             delegation: Delegation::workstream(workstream),
             canvas: Vec::new(),
             tainted: false,
+            editing: None,
             pending: None,
             seq: 0,
         }
@@ -257,28 +267,40 @@ impl Shell {
     }
 
     /// Runs one program for `agent`. Reads go to the canvas; writes are
-    /// planned, mediated and applied (or held for the Seal).
+    /// planned, mediated and applied (or held for the Seal). Several change
+    /// statements separated by `;` become one changeset.
     pub fn run(&mut self, store: &mut dyn Store, src: &str, agent: &str, title: Option<&str>, tainted: bool, time: u64) -> Outcome {
-        let program = match query::parse(src) {
+        let programs = match query::parse_many(src) {
             Ok(p) => p,
             Err(e) => return Outcome::Error(format!("the program does not parse, {e}")),
         };
-        let rows = match store.rows(program.query.ty.as_deref()) {
+        let rows = match store.rows(if programs.len() == 1 { programs[0].query.ty.as_deref() } else { None }) {
             Ok(r) => r,
             Err(e) => return Outcome::Error(e),
         };
-        let selected = query::select(&program.query, &rows);
+        let program = &programs[0];
         if program.write.is_none() {
+            let selected = query::select(&program.query, &rows);
             if agent != "person" && selected.iter().any(|r| is_external(r)) {
                 self.tainted = true;
             }
             let mut content = |id: u64| store.content(id).map(|c| String::from_utf8_lossy(&c).into_owned()).unwrap_or_default();
-            let v = view::build(&program, src, &selected, title, &mut content);
-            self.canvas.retain(|old| old.program != v.program);
-            self.canvas.insert(0, v.clone());
+            let v = view::build(program, src, &selected, title, &mut content);
+            self.show(v.clone());
             return Outcome::Shown(v);
         }
-        let cs = change::plan(&program, src, &selected).unwrap();
+        let mut parts = Vec::new();
+        for p in &programs {
+            parts.push(change::plan(p, src, &query::select(&p.query, &rows)).unwrap());
+        }
+        let cs = if parts.len() == 1 {
+            parts.pop().unwrap()
+        } else {
+            match change::merge(parts, src) {
+                Ok(cs) => cs,
+                Err(e) => return Outcome::Error(e),
+            }
+        };
         let types: Vec<&str> = cs.types(&rows);
         let tainted = tainted || self.tainted;
         let decision = if agent == "person" { Decision::Auto } else { broker::mediate(&cs, &types, &self.delegation, tainted, time) };
@@ -291,6 +313,190 @@ impl Shell {
             }
             Decision::Auto => self.apply(store, cs, agent, "automatic (within the delegation)", time),
         }
+    }
+
+    /// Puts a view on the canvas: newest first, lenses stay, and only the
+    /// last few temporary views are kept.
+    fn show(&mut self, v: View) {
+        self.canvas.retain(|old| old.program != v.program || old.lens.is_some() != v.lens.is_some());
+        self.canvas.insert(0, v);
+        let mut temporary = 0;
+        self.canvas.retain(|old| {
+            if old.lens.is_some() {
+                return true;
+            }
+            temporary += 1;
+            temporary <= EPHEMERAL_VIEWS
+        });
+    }
+
+    /// The pinned lenses, as (id, title, program).
+    fn lenses(store: &mut dyn Store) -> Vec<(u64, String, String)> {
+        let mut out: Vec<(u64, String, String)> = store
+            .rows(Some(LENS_TYPE))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.prop("pinned") != Some("no"))
+            .map(|r| (r.id, r.get("title").unwrap_or_default(), r.prop("program").unwrap_or("").into()))
+            .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1));
+        out
+    }
+
+    fn lens_view(store: &mut dyn Store, id: u64, title: &str, program: &str) -> Option<View> {
+        let p = query::parse(program).ok().filter(|p| p.write.is_none())?;
+        let rows = store.rows(p.query.ty.as_deref()).ok()?;
+        let selected = query::select(&p.query, &rows);
+        let mut content = |id: u64| store.content(id).map(|c| String::from_utf8_lossy(&c).into_owned()).unwrap_or_default();
+        let mut v = view::build(&p, program, &selected, Some(title), &mut content);
+        v.lens = Some(id);
+        Some(v)
+    }
+
+    /// Puts the pinned lenses back on the canvas (after a reboot).
+    pub fn restore(&mut self, store: &mut dyn Store) -> usize {
+        let mut n = 0;
+        for (id, title, program) in Self::lenses(store) {
+            if let Some(v) = Self::lens_view(store, id, &title, &program) {
+                self.canvas.push(v);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// "Keep this": the newest temporary view becomes a lens.
+    pub fn keep(&mut self, store: &mut dyn Store, name: Option<&str>, time: u64) -> Outcome {
+        let Some(v) = self.canvas.iter().find(|v| v.lens.is_none()).cloned() else {
+            return Outcome::Error(String::from("there is no view to keep: ask for one first"));
+        };
+        let title = String::from(name.unwrap_or(&v.title));
+        let cs = Changeset {
+            program: v.program.clone(),
+            summary: format!("keep “{title}” as a lens"),
+            ops: alloc::vec![Op::Create {
+                ty: LENS_TYPE.into(),
+                props: alloc::vec![
+                    (String::from("title"), title.clone()),
+                    (String::from("program"), v.program.clone()),
+                    (String::from("pinned"), String::from("yes")),
+                ],
+                content: String::new(),
+            }],
+        };
+        let out = self.apply(store, cs, "person", "by the person", time);
+        if matches!(out, Outcome::Applied { .. }) {
+            self.canvas.retain(|c| c.program != v.program || c.lens.is_some());
+            if let Some((id, t, p)) = Self::lenses(store).into_iter().find(|(_, t, p)| *t == title && *p == v.program) {
+                if let Some(lv) = Self::lens_view(store, id, &t, &p) {
+                    self.canvas.insert(0, lv);
+                }
+            }
+        }
+        out
+    }
+
+    fn find_lens(store: &mut dyn Store, name: &str) -> Option<(u64, String, String)> {
+        let want = name.trim().to_lowercase();
+        let lenses = Self::lenses(store);
+        lenses.iter().find(|(_, t, _)| t.to_lowercase() == want).or_else(|| lenses.iter().find(|(_, t, _)| t.to_lowercase().contains(&want))).cloned()
+    }
+
+    /// "Open Summer receipts": a lens, by name, with no model call. None if
+    /// no lens has that name (the request then goes to Claude).
+    pub fn open_lens(&mut self, store: &mut dyn Store, name: &str) -> Option<Outcome> {
+        let (id, title, program) = Self::find_lens(store, name)?;
+        let v = Self::lens_view(store, id, &title, &program)?;
+        self.canvas.retain(|c| c.lens != Some(id));
+        self.canvas.insert(0, v.clone());
+        Some(Outcome::Shown(v))
+    }
+
+    /// "Unpin Summer receipts": the lens leaves the canvas (and stays in
+    /// the Vault, unpinned, so it can come back; the change is undoable).
+    pub fn unpin(&mut self, store: &mut dyn Store, name: &str, time: u64) -> Option<Outcome> {
+        let (id, title, _) = Self::find_lens(store, name)?;
+        let version = store.rows(Some(LENS_TYPE)).ok()?.into_iter().find(|r| r.id == id)?.version;
+        let cs = Changeset {
+            program: String::new(),
+            summary: format!("unpin “{title}”"),
+            ops: alloc::vec![Op::Set { id, version, props: alloc::vec![(String::from("pinned"), String::from("no"))] }],
+        };
+        Some(self.apply(store, cs, "person", "by the person", time))
+    }
+
+    /// Starts editing the newest opened text object on the canvas.
+    pub fn begin_edit(&mut self, store: &mut dyn Store) -> Result<String, String> {
+        let Some(v) = self.canvas.iter().find(|v| matches!(v.body, view::Body::Open { .. })) else {
+            return Err(String::from("nothing is open to edit: open a note first"));
+        };
+        let id = *v.ids.first().ok_or_else(|| String::from("nothing is open"))?;
+        let row = store.rows(None)?.into_iter().find(|r| r.id == id).ok_or_else(|| String::from("that object is gone"))?;
+        let text = String::from_utf8_lossy(&store.content(id)?).into_owned();
+        let title = row.get("title").unwrap_or_default();
+        self.editing = Some(editor::Editor::new(id, row.version, &title, &text));
+        self.sync_editor();
+        Ok(title)
+    }
+
+    pub fn edit_key(&mut self, k: editor::Key) {
+        if let Some(e) = self.editing.as_mut() {
+            e.key(k);
+            self.sync_editor();
+        }
+    }
+
+    /// Shows the editor's text and caret in its view.
+    fn sync_editor(&mut self) {
+        let Some(e) = &self.editing else { return };
+        for v in self.canvas.iter_mut() {
+            if let view::Body::Open { text, .. } = &mut v.body {
+                if v.ids.first() == Some(&e.id) {
+                    *text = e.text();
+                    v.caret = Some(e.caret());
+                }
+            }
+        }
+    }
+
+    /// Stops editing; saves a new revision if anything changed.
+    pub fn end_edit(&mut self, store: &mut dyn Store, time: u64) -> Outcome {
+        let Some(e) = self.editing.take() else { return Outcome::Error(String::from("nothing is being edited")) };
+        for v in self.canvas.iter_mut() {
+            v.caret = None;
+        }
+        if !e.dirty {
+            return Outcome::Unchanged(format!("“{}” is unchanged", e.title));
+        }
+        let cs = Changeset {
+            program: String::new(),
+            summary: format!("edit “{}”", e.title),
+            ops: alloc::vec![Op::Write { id: e.id, version: e.version, content: e.text() }],
+        };
+        self.apply(store, cs, "person", "by the person", time)
+    }
+
+    /// Requests Reflex answers on the machine. None means "not local after
+    /// all" (e.g. "open X" when no lens is called X): ask Claude instead.
+    pub fn local(&mut self, store: &mut dyn Store, l: reflex::Local, agent: &str, time: u64) -> Option<Outcome> {
+        use reflex::Local;
+        Some(match l {
+            Local::Undo => self.undo(store, None, time),
+            // Only the person's own hands approve: the chord, never text
+            // that came through the conductor.
+            Local::Approve if agent == "person" => self.approve(store, time),
+            Local::Approve => Outcome::Error(String::from("to approve, press Ctrl+Alt+Enter")),
+            Local::Reject => match self.reject() {
+                Some(what) => Outcome::Denied(format!("you declined: {what}")),
+                None => Outcome::Error(String::from("nothing is waiting for approval")),
+            },
+            Local::Keep(name) => self.keep(store, name.as_deref(), time),
+            Local::Open(name) => return self.open_lens(store, &name),
+            Local::Unpin(name) => return self.unpin(store, &name, time),
+            Local::Do(p) => self.run(store, &p, agent, None, false, time),
+            Local::Program(p) => self.run(store, &p, "reflex", None, false, time),
+            Local::Import => return None,
+        })
     }
 
     fn apply(&mut self, store: &mut dyn Store, cs: Changeset, agent: &str, decision: &str, time: u64) -> Outcome {
@@ -340,24 +546,50 @@ impl Shell {
         }
     }
 
-    /// Re-runs every view on the canvas: views are bound to their programs.
+    /// Re-runs every view on the canvas: views are bound to their programs,
+    /// and lenses re-read theirs (Claude or the person may have changed it,
+    /// or unpinned the lens).
     pub fn refresh(&mut self, store: &mut dyn Store) {
-        let programs: Vec<(String, String)> = self.canvas.iter().map(|v| (v.program.clone(), v.title.clone())).collect();
-        let mut fresh = Vec::new();
-        for (src, title) in programs {
-            let Ok(p) = query::parse(&src) else { continue };
+        let old = core::mem::take(&mut self.canvas);
+        let lenses = Self::lenses(store);
+        for v in old {
+            if let Some(id) = v.lens {
+                if let Some((_, title, program)) = lenses.iter().find(|(l, _, _)| *l == id) {
+                    if let Some(nv) = Self::lens_view(store, id, title, program) {
+                        self.canvas.push(nv);
+                    }
+                }
+                continue;
+            }
+            let Ok(p) = query::parse(&v.program) else { continue };
             let Ok(rows) = store.rows(p.query.ty.as_deref()) else { continue };
             let selected = query::select(&p.query, &rows);
             let mut content = |id: u64| store.content(id).map(|c| String::from_utf8_lossy(&c).into_owned()).unwrap_or_default();
-            let keep_title = if title.chars().next().is_some_and(|c| c.is_ascii_digit()) { None } else { Some(title.as_str()) };
-            fresh.push(view::build(&p, &src, &selected, keep_title, &mut content));
+            let keep_title = if v.title.chars().next().is_some_and(|c| c.is_ascii_digit()) { None } else { Some(v.title.as_str()) };
+            self.canvas.push(view::build(&p, &v.program, &selected, keep_title, &mut content));
         }
-        self.canvas = fresh;
+        // A lens pinned since (or by undoing an unpin) comes back.
+        for (id, title, program) in lenses {
+            if !self.canvas.iter().any(|v| v.lens == Some(id)) {
+                if let Some(v) = Self::lens_view(store, id, &title, &program) {
+                    self.canvas.push(v);
+                }
+            }
+        }
+        self.sync_editor();
     }
 }
 
 /// Types the shell keeps for itself (the conversation); `*` skips them.
-pub const SYSTEM_TYPES: [&str; 2] = ["message", broker::JOURNAL_TYPE];
+pub const SYSTEM_TYPES: [&str; 3] = ["message", broker::JOURNAL_TYPE, LENS_TYPE];
+
+/// Kept views: a lens is a program (query + layout) with a name, stored as
+/// an object. It renders with no model call, owns no data, and Claude can
+/// change it like anything else (`update lens where title = … set program=…`).
+pub const LENS_TYPE: &str = "lens";
+
+/// How many temporary views the canvas keeps besides the lenses.
+pub const EPHEMERAL_VIEWS: usize = 2;
 
 /// One line describing an outcome, identical wherever the shell runs: the
 /// QEMU harness compares the conductor's lines with the simulator's.
@@ -385,6 +617,7 @@ pub fn result_line(out: &Outcome, rows: &[Row]) -> String {
         Outcome::NeedsApproval { .. } => String::from("approval"),
         Outcome::Undone { reverted, conflicts, .. } => format!("undone n={reverted} conflicts={conflicts}"),
         Outcome::Denied(_) => String::from("denied"),
+        Outcome::Unchanged(_) => String::from("unchanged"),
         Outcome::Error(_) => String::from("error"),
     }
 }

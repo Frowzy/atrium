@@ -16,6 +16,14 @@ pub enum Local {
     Import,
     Approve,
     Reject,
+    /// "keep this [as NAME]": the newest view becomes a lens.
+    Keep(Option<String>),
+    /// "open NAME": a lens by name (or, if none matches, a request for Claude).
+    Open(String),
+    /// "unpin NAME" / "close NAME".
+    Unpin(String),
+    /// "/do PROGRAM": the person runs a program themselves.
+    Do(String),
     Program(String),
 }
 
@@ -32,7 +40,26 @@ pub fn normalize(text: &str) -> String {
 
 impl Reflex {
     pub fn lookup(&self, text: &str) -> Option<Local> {
+        let raw = text.trim();
+        if let Some(p) = raw.strip_prefix("/do ") {
+            return Some(Local::Do(p.trim().into()));
+        }
+        let lower = raw.to_lowercase();
+        for prefix in ["keep this as ", "keep it as ", "pin this as ", "save this as "] {
+            if lower.starts_with(prefix) {
+                return Some(Local::Keep(Some(raw[prefix.len()..].trim().trim_matches('"').into())));
+            }
+        }
+        for (prefix, unpin) in [("open ", false), ("unpin ", true), ("close ", true)] {
+            if lower.starts_with(prefix) && raw.len() > prefix.len() {
+                let name: String = raw[prefix.len()..].trim().trim_matches('"').into();
+                return Some(if unpin { Local::Unpin(name) } else { Local::Open(name) });
+            }
+        }
         let t = normalize(text);
+        if matches!(t.as_str(), "keep this" | "keep it" | "pin this" | "keep that") {
+            return Some(Local::Keep(None));
+        }
         match t.as_str() {
             "undo" | "undo that" | "undo it" | "revert that" | "take that back" => return Some(Local::Undo),
             "import" | "import the files" | "import these files" | "import everything" => return Some(Local::Import),

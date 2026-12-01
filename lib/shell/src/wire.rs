@@ -11,6 +11,7 @@ const OP_SET: u8 = 1;
 const OP_DELETE: u8 = 2;
 const OP_CREATE: u8 = 3;
 const OP_APPEND: u8 = 4;
+const OP_WRITE: u8 = 5;
 
 // Field tags inside the nested messages.
 const KIND: u8 = 1;
@@ -57,6 +58,7 @@ pub fn changeset(cs: &Changeset) -> Vec<u8> {
             Op::Delete { id, version } => Writer::new(0).u8(KIND, OP_DELETE).u64(ID, *id).u32(VERSION, *version),
             Op::Create { ty, props, content } => with_props(Writer::new(0).u8(KIND, OP_CREATE).str(TYPE, ty), props).str(TEXT, content),
             Op::Append { id, version, text } => Writer::new(0).u8(KIND, OP_APPEND).u64(ID, *id).u32(VERSION, *version).str(TEXT, text),
+            Op::Write { id, version, content } => Writer::new(0).u8(KIND, OP_WRITE).u64(ID, *id).u32(VERSION, *version).str(TEXT, content),
         };
         w = w.bytes(OP, &o.finish());
     }
@@ -77,6 +79,7 @@ pub fn read_changeset(data: &[u8]) -> Option<Changeset> {
             OP_DELETE => Op::Delete { id, version },
             OP_CREATE => Op::Create { ty: o.string(TYPE), props: props(&o), content: o.string(TEXT) },
             OP_APPEND => Op::Append { id, version, text: o.string(TEXT) },
+            OP_WRITE => Op::Write { id, version, content: o.string(TEXT) },
             _ => return None,
         });
     }

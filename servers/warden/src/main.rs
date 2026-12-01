@@ -80,6 +80,8 @@ fn main(mut boot: Bootstrap) {
         Ok(n) => println!("warden: journal has {n} effects; holding the Vault; consent chord {}", if chord.is_some() { "wired" } else { "absent" }),
         Err(e) => println!("warden: cannot read the journal: {e}"),
     }
+    let lenses = w.shell.restore(&mut RemoteStore(&mut w.vault));
+    println!("warden: {lenses} lens{} back on the canvas", if lenses == 1 { "" } else { "es" });
     w.draw();
 
     let mut handles = alloc::vec![conductor];
@@ -167,6 +169,51 @@ impl Warden {
                 self.draw();
                 ok
             }
+            msg::LOCAL => {
+                let text = r.string(msg::TEXT);
+                let local = shell::reflex::Reflex::default().lookup(&text).filter(|l| !matches!(l, shell::reflex::Local::Import));
+                // Text arrives through the conductor, so it acts as "reflex":
+                // mediated, and never able to approve.
+                match local.and_then(|l| self.shell.local(&mut RemoteStore(&mut self.vault), l, "reflex", now)) {
+                    Some(out) => self.result(req, &out),
+                    None => Writer::new(msg::FAILED).u32(msg::REQ, req).str(msg::TEXT, "not local").finish(),
+                }
+            }
+            msg::EDIT => {
+                let out = match self.shell.begin_edit(&mut RemoteStore(&mut self.vault)) {
+                    Ok(title) => {
+                        println!("warden: editing “{title}”");
+                        Outcome::Unchanged(title)
+                    }
+                    Err(e) => Outcome::Error(e),
+                };
+                self.result(req, &out)
+            }
+            msg::KEY => {
+                use shell::editor::Key;
+                let key = match (r.str(msg::CHAR).and_then(|c| c.chars().next()), r.u32(msg::CODE).map(|c| c as u16)) {
+                    (Some(c), _) => Some(Key::Char(c)),
+                    (None, Some(input::KEY_BACKSPACE)) => Some(Key::Backspace),
+                    (None, Some(input::KEY_DELETE)) => Some(Key::Delete),
+                    (None, Some(input::KEY_ENTER)) => Some(Key::Enter),
+                    (None, Some(input::KEY_LEFT)) => Some(Key::Left),
+                    (None, Some(input::KEY_RIGHT)) => Some(Key::Right),
+                    (None, Some(input::KEY_UP)) => Some(Key::Up),
+                    (None, Some(input::KEY_DOWN)) => Some(Key::Down),
+                    (None, Some(input::KEY_HOME)) => Some(Key::Home),
+                    (None, Some(input::KEY_END)) => Some(Key::End),
+                    _ => None,
+                };
+                if let Some(k) = key {
+                    self.shell.edit_key(k);
+                    self.draw();
+                }
+                ok
+            }
+            msg::STOP => {
+                let out = self.shell.end_edit(&mut RemoteStore(&mut self.vault), now);
+                self.result(req, &out)
+            }
             msg::SCHEMA => {
                 let rows = RemoteStore(&mut self.vault).rows(None).unwrap_or_default();
                 Writer::new(msg::RESULT).u32(msg::REQ, req).str(msg::TEXT, &shell::tools::schema(&rows)).finish()
@@ -231,7 +278,7 @@ impl Warden {
 
     /// The canvas (newest views, then the Vault card) and the Seal.
     fn draw(&mut self) {
-        let views: Vec<View> = self.shell.canvas.iter().take(2).cloned().collect();
+        let views: Vec<View> = self.shell.canvas.iter().take(3).cloned().collect();
         for (i, v) in views.iter().enumerate() {
             self.send(card(i as u32, v));
         }
@@ -272,7 +319,13 @@ impl Warden {
 
 /// A view as a canvas card.
 fn card(index: u32, v: &View) -> Vec<u8> {
-    let w = Writer::new(ui::SET_CARD).u32(ui::INDEX, index);
+    let mut w = Writer::new(ui::SET_CARD).u32(ui::INDEX, index);
+    if v.lens.is_some() {
+        w = w.u8(ui::PINNED, 1);
+    }
+    if let Some((row, col)) = v.caret {
+        w = w.u32(ui::CARET_ROW, row as u32).u32(ui::CARET_COL, col as u32);
+    }
     let table = |mut w: Writer, title: &str, cols: &[&str], rows: &mut dyn Iterator<Item = Vec<String>>, footer: Option<String>| {
         w = w.str(ui::TITLE, title);
         for c in cols {

@@ -528,3 +528,31 @@ with a number attached.
   instead of 268 ms for 500 files.
 - **The conversation log is not mediated.** It is the conductor's own record,
   but it can only ever add `message` objects.
+
+### After M1.4: lenses (Dec 2026)
+**What we learned**
+1. **Lenses fell out of the data model almost for free.** A lens is just an
+   object holding a program. Mediation, undo, the journal and "Claude can
+   edit it" all came from what already existed. "Pin" and "unpin" are a
+   property change. This is the strongest evidence so far that "views over
+   shared data" beats "apps".
+2. **A saved view is only as right as the import underneath it.** Reopening
+   "Summer receipts" is instant and live, but on v1/v2 import it is live *and
+   wrong* (it misses e-mailed and photographed receipts), exactly like the
+   folder baseline's saved spreadsheet. Lenses solve stability, not correctness.
+3. **The per-item path weakened the context economy.** `| read` made W06
+   possible, and the summary-only ratio went from 41× to 23×. That's the right
+   trade, as long as `read` stays explicit and capped.
+4. **Editing is plumbing that the novel parts need.** An in-place editor took
+   a sans-IO buffer, a focus switch and a caret. It ran correctly in QEMU the
+   first time because the same code had been tested on the host first.
+5. **A small parser bug was caught late.** The tool layer used the
+   single-statement parser to decide read versus write, so every
+   multi-statement change was refused. The benchmark caught it; unit tests
+   hadn't covered the tool path for `;`.
+
+**Reversals**
+- **Apps are dropped** in favour of lenses with the text editor as the system
+  lens (alternatives.md §2), now built.
+- **"Damage-tracked compositor" stays dropped.** Full redraws were fine for
+  every scenario here.

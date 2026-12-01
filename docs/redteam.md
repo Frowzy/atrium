@@ -245,7 +245,15 @@ so they are upper bounds for Atrium.
     ahead at 10 s per call (~23 s).
   - Steps: ~1 against ~28.
   - Wrong-object rate on writes: unmeasured until the real model runs.
-- **Surfaces instead of apps.** Not tested yet (lenses come in M1.4).
+- **Surfaces instead of apps** (as of M1.4).
+  - Recurring tasks: a kept lens reopens with no model call and is live
+    (L02 ✓ with ideal enrichment; ✗ on v1/v2 for import reasons).
+  - Stability across sessions: lenses come back after a reboot with the same
+    result (checked in QEMU).
+  - Edit speed: in-place editing ~21 s against ~32 s for the baseline, KLM.
+    Text editing itself is far weaker than a real editor: no wrap, no selection.
+  - Kill criterion "text editing over 50% slower than a plain editor": not
+    triggered on this one task. It needs a proper editing benchmark.
 - **The Seal.** Policy holds in tests: deletes and tainted changes ask, and
   changes outside the delegation are refused. Since M1.3, only the broker can
   draw the Seal, and only the consent chord, which the conductor never sees,

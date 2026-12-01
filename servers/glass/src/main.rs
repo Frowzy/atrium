@@ -182,6 +182,8 @@ fn apply(model: &mut Model, data: &[u8], trusted: bool) {
                 table.rows = cells.chunks(table.cols.len()).map(<[String]>::to_vec).collect();
                 card.table = Some(table);
             }
+            card.pinned = r.u8(msg::PINNED).unwrap_or(0) != 0;
+            card.caret = r.u32(msg::CARET_ROW).zip(r.u32(msg::CARET_COL)).map(|(a, b)| (a as usize, b as usize));
             if card.rows.is_empty() && card.table.is_none() && card.title.is_empty() {
                 if index < model.cards.len() {
                     model.cards.remove(index);

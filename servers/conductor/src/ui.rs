@@ -25,11 +25,15 @@ impl Ui {
     }
 
     pub fn prompt(&self, p: &Prompt) {
+        self.prompt_focus(p, true);
+    }
+
+    pub fn prompt_focus(&self, p: &Prompt, focused: bool) {
         self.send(
             Writer::new(msg::SET_PROMPT)
                 .str(msg::TEXT, &p.text())
                 .u32(msg::CURSOR, p.cursor() as u32)
-                .u8(msg::FOCUSED, 1)
+                .u8(msg::FOCUSED, focused as u8)
                 .finish(),
         );
     }

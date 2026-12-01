@@ -100,6 +100,10 @@ enum Action {
     /// Undo the n-th change of this task's setup from the Seal timeline.
     UndoEntry(usize),
     Unsupported(String),
+    /// The request is answered on the machine (Reflex), with no model call.
+    Reflex,
+    /// The person presses Tab, types this in the opened note, presses Esc.
+    Edit(String),
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +117,8 @@ enum Score {
     /// (program, at least?, n): exactly n results, or more than n.
     Exists(String, bool, usize),
     Rows(usize),
+    /// Some table cell of the final view equals this text.
+    Cell(String),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -138,6 +144,10 @@ fn parse_actions(s: &str) -> Vec<Action> {
                 Action::UndoEntry(n.trim().parse().unwrap_or(1))
             } else if let Some(r) = a.strip_prefix("unsupported:") {
                 Action::Unsupported(r.trim().into())
+            } else if a == "@reflex" {
+                Action::Reflex
+            } else if let Some(t) = a.strip_prefix("@edit ") {
+                Action::Edit(t.into())
             } else {
                 Action::Program(a.into())
             }
@@ -189,6 +199,7 @@ fn parse_tasks(text: &str) -> Result<Vec<Task>, String> {
                         Score::Exists(p.into(), more, k.trim().parse().map_err(|_| format!("line {}: bad count", n + 1))?)
                     }
                     "rows" => Score::Rows(arg.trim().parse().map_err(|_| format!("line {}: rows N", n + 1))?),
+                    "cell" => Score::Cell(arg.trim().into()),
                     other => return Err(format!("line {}: unknown score {other}", n + 1)),
                 });
             }
@@ -286,6 +297,25 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
                 break;
             }
             Action::Undo => sh.undo(&mut v, None, 10),
+            Action::Reflex => match shell::reflex::Reflex::default().lookup(&task.say).and_then(|l| sh.local(&mut v, l, "person", 10)) {
+                Some(out) => out,
+                None => Outcome::Error(String::from("not a Reflex request")),
+            },
+            Action::Edit(text) => {
+                // Tab, the text, Esc: the person edits in place.
+                run.steps += 2;
+                run.keys += text.chars().count() + 2;
+                secs += M + (text.chars().count() + 2) as f64 * K;
+                match sh.begin_edit(&mut v) {
+                    Ok(_) => {
+                        for c in text.chars() {
+                            sh.edit_key(shell::editor::Key::Char(c));
+                        }
+                        sh.end_edit(&mut v, 10)
+                    }
+                    Err(e) => Outcome::Error(e),
+                }
+            }
             Action::UndoEntry(n) => {
                 // Open the Seal timeline, pick the entry, confirm with the chord.
                 run.keys = 2;
@@ -296,7 +326,7 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
             }
             Action::Program(p) => {
                 run.model_calls += 1;
-                let is_write = shell::query::parse(p).is_ok_and(|q| q.write.is_some());
+                let is_write = shell::query::parse_many(p).is_ok_and(|q| q[0].write.is_some());
                 let input = web::json::Value::obj(vec![("program", p.as_str().into())]);
                 let out = shell::tools::run(&mut sh, &mut v, if is_write { "vault_change" } else { "vault_query" }, &input, 10);
                 run.to_model += out.for_model().len();
@@ -387,6 +417,9 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
                 ok &= if *more { rows.len() > *n } else { rows.len() == *n };
             }
             Score::Rows(n) => ok &= last_view.as_ref().is_some_and(|view| view.ids.len() == *n),
+            Score::Cell(text) => {
+                ok &= last_view.as_ref().is_some_and(|view| matches!(&view.body, Body::Table { rows, .. } if rows.iter().flatten().any(|c| c == text)))
+            }
         }
     }
     run.ok = ok;
@@ -414,6 +447,10 @@ struct Baseline<'a> {
     sheet_open: bool,
     sheet_total: Option<f64>,
     counted: Option<usize>,
+    /// The strategy picked files (so a change is judged on which ones).
+    selected: bool,
+    /// Earlier tasks' kept files and sheet totals, for `like TASK`.
+    earlier: &'a HashMap<String, (Vec<usize>, Option<f64>)>,
 }
 
 impl Baseline<'_> {
@@ -499,12 +536,22 @@ impl Baseline<'_> {
                 self.listing.retain(|&i| self.rows[i].prop("path").unwrap().rsplit('/').next().unwrap().to_lowercase().contains(&w));
             }
             "scan" => self.think((self.listing.len() as f64 / 10.0).ceil()),
+            "like" => {
+                // A sheet made earlier holds what that task copied into it,
+                // as it was then (it does not update itself).
+                if let Some((kept, total)) = self.earlier.get(arg.trim()) {
+                    self.kept.extend(kept.iter().copied());
+                    self.sheet_total = *total;
+                }
+            }
             "names" | "thumbs" => {
+                self.selected = true;
                 self.think((self.listing.len() as f64 / if op == "thumbs" { 12.0 } else { 10.0 }).ceil());
                 let keep: Vec<usize> = self.listing.iter().copied().filter(|&i| relevant(self, i)).collect();
                 self.kept.extend(keep);
             }
             "open" => {
+                self.selected = true;
                 let listing = self.listing.clone();
                 for i in listing {
                     self.open_file(i);
@@ -514,6 +561,7 @@ impl Baseline<'_> {
                 }
             }
             "pick" => {
+                self.selected = true;
                 let listing = self.listing.clone();
                 for i in listing {
                     self.open_file(i);
@@ -626,7 +674,7 @@ impl Baseline<'_> {
     }
 }
 
-fn run_baseline(task: &Task, rows: &[Row], want: &HashSet<String>, truth: &HashMap<String, Truth>) -> Result<Run, String> {
+fn run_baseline(task: &Task, rows: &[Row], want: &HashSet<String>, truth: &HashMap<String, Truth>, earlier: &mut HashMap<String, (Vec<usize>, Option<f64>)>) -> Result<Run, String> {
     let mut b = Baseline {
         rows,
         secs: 0.0,
@@ -639,12 +687,15 @@ fn run_baseline(task: &Task, rows: &[Row], want: &HashSet<String>, truth: &HashM
         sheet_open: false,
         sheet_total: None,
         counted: None,
+        selected: false,
+        earlier: &*earlier,
     };
     b.think(1.0);
     for s in &task.base {
         b.step(s, want).map_err(|e| format!("{}: {e}", task.id))?;
     }
     let got: HashSet<String> = b.kept.iter().map(|&i| b.path(i).to_string()).collect();
+    let (kept, total) = (b.kept.clone(), b.sheet_total);
     let (p, r) = prf(&got, want);
     let mut run = Run { supported: true, precision: p, recall: r, steps: b.steps, keys: b.keys, seconds: b.secs, ..Default::default() };
     let mut ok = true;
@@ -658,16 +709,18 @@ fn run_baseline(task: &Task, rows: &[Row], want: &HashSet<String>, truth: &HashM
                 ok &= err < 0.005;
             }
             Score::Count => ok &= b.counted == Some(want.len()),
-            Score::Content(..) | Score::Exists(..) => ok &= b.write_secs > 0.0 && r >= 0.999,
+            Score::Content(..) | Score::Exists(..) => ok &= b.write_secs > 0.0 && (!b.selected || r >= 0.999),
             // Reading a sheet the person keeps by hand: modelled as success.
-            Score::Rows(_) => {}
+            Score::Rows(_) | Score::Cell(_) => {}
         }
     }
     run.ok = ok;
+    let write_secs = b.write_secs;
+    earlier.insert(task.id.clone(), (kept, total));
     if task.recover {
         // Reversing it by hand: the person repeats the writes (and has to
         // remember what they were); editors' undo stacks are gone by now.
-        run.undo_seconds = Some(b.write_secs.max(M + 4.0 * K) + M);
+        run.undo_seconds = Some(write_secs.max(M + 4.0 * K) + M);
     }
     Ok(run)
 }
@@ -706,10 +759,11 @@ pub fn main(args: &[String]) -> Result<(), String> {
 
     // Truth sets and the baseline are independent of how Atrium imported.
     let mut table: Vec<Row3> = Vec::new();
+    let mut earlier = HashMap::new();
     for t in &tasks {
         let q = shell::query::parse(&t.truth).map_err(|e| format!("{}: truth: {e}", t.id))?;
         let want: HashSet<String> = shell::query::select(&q.query, &trows).iter().map(|r| r.prop("path").unwrap().to_string()).collect();
-        let base = run_baseline(t, &trows, &want, &truth)?;
+        let base = run_baseline(t, &trows, &want, &truth, &mut earlier)?;
         table.push(Row3 { task: t.clone(), base, atrium: Vec::new() });
     }
     let mut import_notes = Vec::new();
@@ -901,6 +955,13 @@ fn enrichment_estimate(media: &Path) -> String {
     )
 }
 
+/// One thing the person does in the QEMU run.
+enum Input {
+    Say(String),
+    Chord,
+    Edit(String),
+}
+
 /// `cargo xtask bench --qemu`: the same tasks, typed into Atrium running in
 /// QEMU against the mock (or, later, the real model), checked line by line
 /// against the simulator running the same inputs in the same order. A
@@ -910,21 +971,17 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
     crate::corpus::build(&media)?;
     let truth = load_truth(&media)?;
     let tasks = parse_tasks(&fs::read_to_string(crate::root().join("bench/tasks.txt")).map_err(|e| e.to_string())?)?;
-    // Tasks Claude does with programs alone (setups and Seal clicks need a person).
-    let eligible: Vec<&Task> = tasks
-        .iter()
-        .filter(|t| t.setup.is_empty())
-        .filter(|t| t.variants.iter().find(|(k, _)| k.is_none()).is_some_and(|(_, a)| !a.is_empty() && a.iter().all(|x| matches!(x, Action::Program(_)))))
-        .collect();
 
-    // The simulator's expected lines, running the inputs in sequence on one Vault.
+    // The simulator's expected lines, running the same inputs in sequence on
+    // one Vault, exactly as the person would type them into Atrium.
     let imp = sim::import(&media, Import::V2, &truth)?;
     let mut v = imp.vault;
     let mut sh = Shell::new("Spark");
     sh.record(&mut v, sim::IMPORT_CAUSE, "person", "import 500 files", 500, 0).unwrap();
-    let mut inputs: Vec<(String, String, String)> = Vec::new(); // (task, typed, expected line)
+    let mut inputs: Vec<(String, Input, String)> = Vec::new(); // (task, what is typed, expected line)
     let line = |out: &Outcome, v: &mut SimVault| shell::result_line(out, &v.rows(None).unwrap());
-    for t in &eligible {
+    let reflex = shell::reflex::Reflex::default();
+    for t in &tasks {
         let actions = t
             .variants
             .iter()
@@ -933,26 +990,52 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
             .or_else(|| t.variants.iter().find(|(k, _)| k.is_none()))
             .map(|(_, a)| a.clone())
             .unwrap_or_default();
-        if !actions.iter().all(|a| matches!(a, Action::Program(_))) {
+        // Claude's programs, Reflex and the editor; Seal-timeline clicks are
+        // covered by the simulator only.
+        if actions.is_empty() || !actions.iter().all(|a| matches!(a, Action::Program(_) | Action::Reflex | Action::Edit(_))) {
             continue;
         }
+        // Setups: the person types them as programs ("/do …").
+        for s in &t.setup {
+            let out = sh.local(&mut v, shell::reflex::Local::Do(s.clone()), "reflex", 1).unwrap();
+            inputs.push((t.id.clone(), Input::Say(format!("/do {s}")), line(&out, &mut v)));
+        }
         let mut last = None;
+        let mut said = false;
         for a in &actions {
-            if let Action::Program(p) = a {
-                let is_write = shell::query::parse(p).is_ok_and(|q| q.write.is_some());
-                let input = web::json::Value::obj(vec![("program", p.as_str().into())]);
-                last = Some(shell::tools::run(&mut sh, &mut v, if is_write { "vault_change" } else { "vault_query" }, &input, 1));
+            match a {
+                Action::Program(p) => {
+                    let is_write = shell::query::parse_many(p).is_ok_and(|q| q[0].write.is_some());
+                    let input = web::json::Value::obj(vec![("program", p.as_str().into())]);
+                    last = Some(shell::tools::run(&mut sh, &mut v, if is_write { "vault_change" } else { "vault_query" }, &input, 1));
+                }
+                Action::Reflex => last = reflex.lookup(&t.say).and_then(|l| sh.local(&mut v, l, "reflex", 1)),
+                Action::Edit(text) => {
+                    if !said {
+                        inputs.push((t.id.clone(), Input::Say(t.say.clone()), line(last.as_ref().unwrap(), &mut v)));
+                        said = true;
+                    }
+                    sh.begin_edit(&mut v).map_err(|e| format!("{}: {e}", t.id))?;
+                    for c in text.chars() {
+                        sh.edit_key(shell::editor::Key::Char(c));
+                    }
+                    let out = sh.end_edit(&mut v, 1);
+                    inputs.push((t.id.clone(), Input::Edit(text.clone()), line(&out, &mut v)));
+                    last = None;
+                }
+                _ => {}
             }
         }
-        let out = last.unwrap();
-        inputs.push((t.id.clone(), t.say.clone(), line(&out, &mut v)));
-        if matches!(out, Outcome::NeedsApproval { .. }) {
-            let out = sh.approve(&mut v, 2);
-            inputs.push((t.id.clone(), "approve".into(), line(&out, &mut v)));
+        if let Some(out) = last {
+            inputs.push((t.id.clone(), Input::Say(t.say.clone()), line(&out, &mut v)));
+            if matches!(out, Outcome::NeedsApproval { .. }) {
+                let out = sh.approve(&mut v, 2);
+                inputs.push((t.id.clone(), Input::Chord, line(&out, &mut v)));
+            }
         }
         if t.recover {
             let out = sh.undo(&mut v, None, 3);
-            inputs.push((t.id.clone(), "undo".into(), line(&out, &mut v)));
+            inputs.push((t.id.clone(), Input::Say("undo".into()), line(&out, &mut v)));
         }
     }
 
@@ -970,13 +1053,14 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
         run_args.push("--mock".into());
     }
     run_args.extend(args.iter().filter(|a| *a != "--real").cloned());
-    for (_, typed, _) in &inputs {
-        if typed == "approve" {
+    for (_, input, _) in &inputs {
+        match input {
+            Input::Say(text) => run_args.extend(["--type".into(), text.clone()]),
             // Approval is the chord, never typed words.
-            run_args.extend(["--chord".into(), "--after".into(), "bench: result".into()]);
-        } else {
-            run_args.extend(["--type".into(), typed.clone(), "--after".into(), "bench: result".into()]);
+            Input::Chord => run_args.push("--chord".into()),
+            Input::Edit(text) => run_args.extend(["--key".into(), "tab".into(), "--keys".into(), text.clone(), "--key".into(), "esc".into()]),
         }
+        run_args.extend(["--after".into(), "bench: result".into()]);
     }
     let shot = crate::root().join("target/run/bench-qemu.png");
     run_args.extend(["--screenshot".into(), shot.display().to_string()]);
@@ -1001,9 +1085,14 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
     if let Err(e) = &run {
         let _ = writeln!(s, "Run error: `{e}`\n");
     }
-    let _ = writeln!(s, "| task | typed (approve = the Ctrl+Alt+Enter chord) | simulator | QEMU | |\n|---|---|---|---|---|");
-    for (i, (id, typed, want)) in inputs.iter().enumerate() {
+    let _ = writeln!(s, "| task | typed or pressed | simulator | QEMU | |\n|---|---|---|---|---|");
+    for (i, (id, input, want)) in inputs.iter().enumerate() {
         let g = got.get(i).map_or("(none)", String::as_str);
+        let typed = match input {
+            Input::Say(t) => t.replace('|', "\\|"),
+            Input::Chord => String::from("Ctrl+Alt+Enter"),
+            Input::Edit(t) => format!("Tab, “{t}”, Esc"),
+        };
         let _ = writeln!(s, "| {id} | {typed} | `{want}` | `{g}` | {} |", if g == want { "✓" } else { "✗" });
     }
     let out = crate::root().join("bench/qemu.md");

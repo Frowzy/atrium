@@ -6,6 +6,7 @@ use query::{Cond, Op as QOp, Stage, Write, parse};
 use alloc::string::ToString;
 use vault::{BlockDevice, Change, Vault};
 use view::Body;
+use alloc::string::String;
 
 struct Ram(Vec<u8>);
 impl BlockDevice for Ram {
@@ -89,7 +90,8 @@ fn reads_show_views_and_summaries() {
     assert!(matches!(o.body, Body::Open { ref text, .. } if text == "Planted garlic."));
     let Outcome::Shown(n) = sh.run(&mut v, "* where when in 2026-05 | count", "claude", None, false, 0) else { panic!() };
     assert!(matches!(n.body, Body::Number { ref value, .. } if value == "1"));
-    assert_eq!(sh.canvas.len(), 4);
+    // Only the newest temporary views stay on the canvas.
+    assert_eq!(sh.canvas.len(), EPHEMERAL_VIEWS);
 }
 
 #[test]
@@ -254,4 +256,136 @@ fn changesets_and_entries_survive_the_wire() {
         undone_by: Some("ws/undo2".into()),
     };
     assert_eq!(wire::read_entry(&wire::entry(&e)).unwrap(), e);
+}
+
+#[test]
+fn a_kept_view_becomes_a_lens_that_survives_a_reboot() {
+    let mut v = sample();
+    let mut sh = Shell::new("ws");
+    let summer = "receipt where date in 2026-06..2026-08 sort date | table date merchant amount | total amount";
+    sh.run(&mut v, summer, "claude", None, false, 0);
+    let out = sh.local(&mut v, reflex::Reflex::default().lookup("keep this as Summer receipts").unwrap(), "person", 1).unwrap();
+    assert!(matches!(out, Outcome::Applied { .. }), "{out:?}");
+    assert_eq!(sh.canvas[0].lens.is_some(), true);
+    assert_eq!(sh.canvas[0].title, "Summer receipts");
+    // Lenses aren't the person's things: `*` doesn't list them.
+    assert!(v.rows(None).unwrap().iter().all(|r| r.ty != LENS_TYPE));
+    // Reboot: the lens is back on the canvas with no model call, and live.
+    let mut v = Vault::open(v.into_device(), 5).unwrap();
+    let mut sh = Shell::new("ws");
+    sh.load(&mut v).unwrap();
+    assert_eq!(sh.restore(&mut v), 1);
+    let Body::Table { rows, .. } = &sh.canvas[0].body else { panic!() };
+    assert_eq!(rows.len(), 3);
+    sh.run(&mut v, "create receipt set date=2026-07-30, merchant=Kiosk, amount=2.00", "person", None, false, 2);
+    let Body::Table { rows, footer, .. } = &sh.canvas.iter().find(|c| c.lens.is_some()).unwrap().body else { panic!() };
+    assert_eq!((rows.len(), footer.as_ref().unwrap().1.as_str()), (4, "41.50"));
+    // Claude can change the lens like any object; the canvas follows.
+    let out = sh.run(&mut v, "update lens where title = \"Summer receipts\" set program=\"receipt where date in 2026-06..2026-08 | count\"", "claude", None, false, 3);
+    assert!(matches!(out, Outcome::Applied { .. }), "{out:?}");
+    assert!(matches!(&sh.canvas.iter().find(|c| c.lens.is_some()).unwrap().body, Body::Number { value, .. } if value == "4"));
+    // "open" finds it by name; unpin removes it; undo brings it back.
+    assert!(matches!(sh.local(&mut v, reflex::Local::Open("summer".into()), "person", 4), Some(Outcome::Shown(_))));
+    assert!(sh.local(&mut v, reflex::Local::Open("my note about garlic".into()), "person", 4).is_none());
+    assert!(matches!(sh.local(&mut v, reflex::Local::Unpin("Summer receipts".into()), "person", 5), Some(Outcome::Applied { .. })));
+    assert!(sh.canvas.iter().all(|c| c.lens.is_none()));
+    sh.undo(&mut v, None, 6);
+    assert!(sh.canvas.iter().any(|c| c.lens.is_some()));
+}
+
+#[test]
+fn per_item_changes_read_then_one_changeset() {
+    let mut v = sample();
+    for (n, text) in [(1, "Planted garlic along the fence."), (2, "Lentil soup for four.")] {
+        let props = vec![("title".into(), alloc::format!("Untitled {n}")), ("path".into(), alloc::format!("Notes/Untitled {n}.md"))];
+        v.put(Change { ty: "note".into(), props, content: text.as_bytes().to_vec(), actor: "import".into(), cause: "import/1".into(), ..Default::default() }).unwrap();
+    }
+    v.commit().unwrap();
+    let mut sh = Shell::new("ws");
+    // `| read` is the deliberate way for the model to see contents.
+    let Outcome::Shown(view) = sh.run(&mut v, "note where title ~ untitled sort title | read", "claude", None, false, 0) else { panic!() };
+    let s = view.summary();
+    assert!(s.contains("Planted garlic along the fence.") && s.contains("path=\"Notes/Untitled 2.md\""), "{s}");
+    // One program, several statements: one changeset, one undo.
+    let prog = "update note where path = \"Notes/Untitled 1.md\" set title=\"Garlic planting\"; update note where path = \"Notes/Untitled 2.md\" set title=\"Lentil soup\"";
+    let out = sh.run(&mut v, prog, "claude", None, false, 1);
+    assert!(matches!(out, Outcome::Applied { objects: 2, .. }), "{out:?}");
+    assert_eq!(v.rows(Some("note")).unwrap().iter().filter(|r| r.prop("title").is_some_and(|t| t.starts_with("Untitled"))).count(), 0);
+    assert!(matches!(sh.undo(&mut v, None, 2), Outcome::Undone { reverted: 2, .. }));
+    assert_eq!(v.rows(Some("note")).unwrap().iter().filter(|r| r.prop("title").is_some_and(|t| t.starts_with("Untitled"))).count(), 2);
+    // Reads can't be combined; conflicting statements are refused.
+    assert!(sh.run(&mut v, "note | count; note | count", "claude", None, false, 3).is_error());
+    assert!(sh.run(&mut v, "update note set a=1; delete note where title ~ untitled", "claude", None, false, 3).is_error());
+}
+
+#[test]
+fn streaks_count_consecutive_days() {
+    let mut v = sample();
+    let mut sh = Shell::new("ws");
+    for d in ["2026-11-27", "2026-11-29", "2026-11-30", "2026-12-01"] {
+        sh.run(&mut v, &alloc::format!("create habit set name=workout, date={d}"), "person", None, false, 0);
+    }
+    sh.run(&mut v, "create habit set name=reading, date=2026-11-30", "person", None, false, 0);
+    let Outcome::Shown(view) = sh.run(&mut v, "habit | group name streak date", "claude", None, false, 1) else { panic!() };
+    let Body::Table { rows, cols, .. } = view.body else { panic!() };
+    assert_eq!(cols, vec!["name".to_string(), "count".into(), "streak".into()]);
+    assert_eq!(rows[0], vec!["workout".to_string(), "4".into(), "3 days".into()]);
+    assert_eq!(rows[1], vec!["reading".to_string(), "1".into(), "1 day".into()]);
+}
+
+#[test]
+fn editing_a_note_saves_an_undoable_revision() {
+    let mut v = sample();
+    let mut sh = Shell::new("ws");
+    assert!(sh.begin_edit(&mut v).is_err(), "nothing open yet");
+    sh.run(&mut v, "note where title = \"Garden 4\" | open", "claude", None, false, 0);
+    assert_eq!(sh.begin_edit(&mut v).unwrap(), "Garden 4");
+    for c in " Water daily.".chars() {
+        sh.edit_key(editor::Key::Char(c));
+    }
+    assert_eq!(sh.canvas[0].caret, Some((0, 28)));
+    let out = sh.end_edit(&mut v, 1);
+    assert!(matches!(out, Outcome::Applied { objects: 1, ref summary, .. } if summary == "edit “Garden 4”"), "{out:?}");
+    let id = sh.canvas[0].ids[0];
+    assert_eq!(v.content(id).unwrap(), b"Planted garlic. Water daily.");
+    assert_eq!(sh.canvas[0].caret, None);
+    // Closing without edits saves nothing.
+    sh.begin_edit(&mut v).unwrap();
+    assert!(matches!(sh.end_edit(&mut v, 2), Outcome::Unchanged(_)));
+    // The revision is undoable like any change.
+    sh.undo(&mut v, None, 3);
+    assert_eq!(v.content(id).unwrap(), b"Planted garlic.");
+}
+
+#[test]
+fn plurals() {
+    for (p, s) in [("receipts", "receipt"), ("lens", "lens"), ("lenses", "lens"), ("photos", "photo"), ("glasses", "glass"), ("boxes", "box"), ("notes", "note")] {
+        assert_eq!(query::singular(p), s);
+    }
+}
+
+#[test]
+fn reflex_builtins_for_lenses_and_typed_programs() {
+    let r = reflex::Reflex::default();
+    assert_eq!(r.lookup("keep this"), Some(reflex::Local::Keep(None)));
+    assert_eq!(r.lookup("Keep this as Summer receipts"), Some(reflex::Local::Keep(Some("Summer receipts".into()))));
+    assert_eq!(r.lookup("open Summer receipts"), Some(reflex::Local::Open("Summer receipts".into())));
+    assert_eq!(r.lookup("unpin Habits"), Some(reflex::Local::Unpin("Habits".into())));
+    assert_eq!(r.lookup("/do note | count"), Some(reflex::Local::Do("note | count".into())));
+    // Typed words never approve: the conductor's text arrives as "reflex".
+    let mut v = sample();
+    let mut sh = Shell::new("ws");
+    sh.run(&mut v, "delete receipt where merchant ~ taxi", "claude", None, false, 0);
+    assert!(sh.local(&mut v, reflex::Local::Approve, "reflex", 1).unwrap().is_error());
+    assert!(sh.pending().is_some());
+}
+
+#[test]
+fn tools_accept_multi_statement_changes() {
+    let mut v = sample();
+    let mut sh = Shell::new("ws");
+    let input = web::json::parse("{\"program\":\"update receipt where merchant ~ taxi set a=1; update receipt where merchant ~ bakery set a=2\"}").unwrap();
+    let out = tools::run(&mut sh, &mut v, "vault_change", &input, 0);
+    assert!(matches!(out, Outcome::Applied { objects: 3, .. }), "{out:?}");
+    assert!(tools::run(&mut sh, &mut v, "vault_query", &input, 0).is_error(), "a change is not a read");
 }

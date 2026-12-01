@@ -51,6 +51,8 @@ struct Conductor {
     said: String,
     programs: Vec<String>,
     last: Option<warden::Reply>,
+    /// Keys go to the Prompt, or to the editor on the canvas (Tab switches).
+    editing: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,6 +108,7 @@ fn main(mut boot: Bootstrap) {
         said: String::new(),
         programs: Vec::new(),
         last: None,
+        editing: false,
     };
     c.restore_conversation();
     c.refresh_context();
@@ -349,20 +352,69 @@ impl Conductor {
                 println!("conductor: typed approval ignored (only the consent chord approves)");
                 self.ui.add(Speaker::System, "To approve, press Ctrl+Alt+Enter: typed words can't approve changes.");
             }
-            Local::Undo | Local::Reject | Local::Program(_) => {
+            Local::Program(p) => {
                 let Some(w) = self.warden.as_mut() else { return false };
-                let reply = match &local {
-                    Local::Undo => w.ask(wmsg::UNDO, |b| b),
-                    Local::Reject => w.ask(wmsg::REJECT, |b| b),
-                    Local::Program(p) => w.ask(wmsg::RUN, |b| b.str(wmsg::PROGRAM, p).str(wmsg::AGENT, "reflex")),
-                    _ => unreachable!(),
-                };
-                self.ui.add(Speaker::System, &reply.text);
+                let reply = w.ask(wmsg::RUN, |b| b.str(wmsg::PROGRAM, &p).str(wmsg::AGENT, "reflex"));
+                self.ui.add(Speaker::System, reply.text.lines().next().unwrap_or(""));
+                self.last = Some(reply);
+                self.finish_turn();
+            }
+            // Undo, reject, keep this, open/unpin a lens, /do: the broker's
+            // Reflex. "open X" with no lens called X falls through to Claude.
+            _ => {
+                let Some(w) = self.warden.as_mut() else { return false };
+                let Ok(data) = w.call(wmsg::LOCAL, |b| b.str(wmsg::TEXT, text)) else { return false };
+                let r = Reader::new(&data).unwrap();
+                let reply = warden::Reply { text: r.string(wmsg::TEXT), line: r.string(wmsg::LINE), error: r.u8(wmsg::ERROR).unwrap_or(0) != 0 };
+                // The canvas shows the result; the conversation gets one line.
+                self.ui.add(Speaker::System, reply.text.lines().next().unwrap_or(""));
                 self.last = Some(reply);
                 self.finish_turn();
             }
         }
         true
+    }
+
+    /// Tab: start editing the opened note on the canvas, or stop (saving).
+    fn toggle_editing(&mut self) {
+        let Some(w) = self.warden.as_mut() else { return };
+        if self.editing {
+            let reply = w.ask(wmsg::STOP, |b| b);
+            self.editing = false;
+            println!("conductor: editing stopped: {}", reply.text);
+            println!("bench: result {}", reply.line);
+            self.ui.add(Speaker::System, &reply.text);
+        } else {
+            let reply = w.ask(wmsg::EDIT, |b| b);
+            if reply.error {
+                self.ui.add(Speaker::System, &reply.text);
+                return;
+            }
+            self.editing = true;
+            println!("conductor: editing “{}” (Tab or Esc saves)", reply.text);
+            self.ui.add(Speaker::System, &format!("Editing “{}”. Tab or Esc saves and returns to the Prompt.", reply.text));
+        }
+        self.ui.prompt_focus(&self.prompt, !self.editing);
+    }
+
+    /// While editing, keys go to the broker's editor, not the Prompt.
+    fn editor_input(&mut self, r: &Reader) {
+        let Some(w) = self.warden.as_mut() else { return };
+        match r.kind {
+            input::TEXT => {
+                let text = r.string(input::CHAR);
+                let _ = w.call(wmsg::KEY, |b| b.str(wmsg::CHAR, &text));
+            }
+            input::KEY if r.u32(input::PRESSED).unwrap_or(0) != 0 => {
+                let code = r.u32(input::CODE).unwrap_or(0) as u16;
+                if code == input::KEY_TAB || code == input::KEY_ESC {
+                    self.toggle_editing();
+                } else {
+                    let _ = w.call(wmsg::KEY, |b| b.u32(wmsg::CODE, code as u32));
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Gives Claude the current schema and the two Vault tools.
@@ -443,7 +495,10 @@ impl Conductor {
                     if stop_reason == "tool_use" {
                         let results = self.run_tools(&assistant);
                         if let Some(net) = self.net.as_mut() {
-                            self.ui.add(Speaker::Claude, "");
+                            // Continue in the same line if Claude said nothing yet.
+                            if !text.trim().is_empty() {
+                                self.ui.add(Speaker::Claude, "");
+                            }
                             self.ui.streaming(true);
                             self.claude.continue_with(net, results);
                         }
@@ -472,6 +527,10 @@ impl Conductor {
 
     fn on_input(&mut self, data: &[u8]) {
         let Some(r) = Reader::new(data) else { return };
+        if self.editing {
+            self.editor_input(&r);
+            return;
+        }
         match r.kind {
             input::TEXT => {
                 for ch in r.str(input::CHAR).unwrap_or("").chars() {
@@ -492,6 +551,10 @@ impl Conductor {
                     input::KEY_RIGHT => self.prompt.right(),
                     input::KEY_HOME => self.prompt.home(),
                     input::KEY_END => self.prompt.end(),
+                    input::KEY_TAB => {
+                        self.toggle_editing();
+                        false
+                    }
                     _ => false,
                 };
                 if changed {

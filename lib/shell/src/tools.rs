@@ -14,12 +14,17 @@ Programs (one per tool call):
   <type> [where <cond> and <cond> ...] [sort <key> [desc]] [limit N] [| <view>]...
   update <query> set k=v[, k=v]   |   delete <query>
   create <type> set k=v[, k=v] [content \"text\"]   |   append <query> \"text\"
+  Several changes separated by ; are applied (and undone) together as one change.
 Types are names like receipt, note, photo (plurals ok) or * for any type.
 Conditions: key = v, != v, ~ v (contains, case-insensitive, alternatives with |), !~ v, < <= > >= v,
   key in A..B (inclusive, by prefix: date in 2026-06..2026-08 is June to August), key in 2026-07, has key, missing key.
 Virtual keys: when (the date of anything), title, text (title and start of content), type, id.
-Views: table k1 k2 ... | list [k] | grid | count | total k | group k [total k] | open.
+Views: table k1 k2 ... | list [k] | grid | count | total k | group k [total k] [streak datekey] | open | read.
   e.g. receipt where when in 2026-06..2026-08 sort date | table date merchant amount | total amount
+  Results go to the person's screen and you get a summary. Only `| read` gives you the items' contents
+  (up to 20, excerpts): use it when you must judge items one by one, then change them with ; statements.
+Lenses: views the person kept (type lens: title, program, pinned). Change one with
+  update lens where title = \"...\" set program=\"...\" and it updates on their screen.
 Quote values with spaces: merchant = \"Café Lisboa\".";
 
 pub fn tool_defs() -> Value {
@@ -88,8 +93,8 @@ After a tool call, answer in one short plain sentence. Today is {today}.\n\n{LAN
 /// Runs a tool call. Returns the outcome (for the canvas and the journal).
 pub fn run(shell: &mut Shell, store: &mut dyn Store, name: &str, input: &Value, time: u64) -> Outcome {
     let Some(program) = input.str("program") else { return Outcome::Error(String::from("missing \"program\"")) };
-    let is_write = match crate::query::parse(program) {
-        Ok(p) => p.write.is_some(),
+    let is_write = match crate::query::parse_many(program) {
+        Ok(p) => p[0].write.is_some(),
         Err(e) => return Outcome::Error(format!("the program does not parse, {e}")),
     };
     match (name, is_write) {

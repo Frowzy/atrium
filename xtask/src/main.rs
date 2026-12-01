@@ -13,6 +13,8 @@
 //!   --screenshot PATH save a PNG of the screen once all expectations are met
 //!   --type TEXT       type TEXT (then Enter) after the expectations are met
 //!   --chord           press the consent chord (Ctrl+Alt+Enter)
+//!   --key NAME        press one key (QEMU qcode: tab, esc, …)
+//!   --keys TEXT       type TEXT without pressing Enter
 //!   --after TEXT      wait for TEXT after typing (repeatable)
 //!   --interactive     keep running until QEMU exits (no expectations)
 //!   --mock            serve a local mock of the Messages API and point Atrium at it
@@ -183,6 +185,10 @@ enum Step {
     Type(String),
     /// The consent chord, Ctrl+Alt+Enter.
     Chord,
+    /// One key by QEMU qcode name (tab, esc, …).
+    Key(String),
+    /// Type text without pressing Enter.
+    Keys(String),
 }
 
 struct RunOptions {
@@ -220,6 +226,8 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
             "--expect" | "--after" => o.steps.push(Step::Expect(val()?)),
             "--type" => o.steps.push(Step::Type(val()?)),
             "--chord" => o.steps.push(Step::Chord),
+            "--key" => o.steps.push(Step::Key(val()?)),
+            "--keys" => o.steps.push(Step::Keys(val()?)),
             "--mock" => o.mock = true,
             "--fresh-vault" => o.fresh_vault = true,
             "--media" => o.media = true,
@@ -425,6 +433,19 @@ fn supervise(child: &mut Child, o: &RunOptions, serial: &Path, qmp: &Path, start
                         println!("  ⌨ typed {text:?} + Enter");
                         phase += 1;
                     }
+                    Step::Key(name) => {
+                        let q = connect_qmp(&mut qmp_conn, qmp)?;
+                        q.command(&format!(r#"{{"execute":"send-key","arguments":{{"keys":[{{"type":"qcode","data":"{name}"}}]}}}}"#))?;
+                        println!("  ⌨ pressed {name}");
+                        sleep(Duration::from_millis(150));
+                        phase += 1;
+                    }
+                    Step::Keys(text) => {
+                        let q = connect_qmp(&mut qmp_conn, qmp)?;
+                        q.type_chars(text)?;
+                        println!("  ⌨ typed {text:?}");
+                        phase += 1;
+                    }
                     Step::Chord => {
                         let q = connect_qmp(&mut qmp_conn, qmp)?;
                         q.command(r#"{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ctrl"},{"type":"qcode","data":"alt"},{"type":"qcode","data":"ret"}],"hold-time":60}}"#)?;
@@ -531,6 +552,12 @@ impl Qmp {
 
     /// Types text through QMP key events (US layout), then Enter.
     fn type_text(&mut self, text: &str) -> Result<(), String> {
+        self.type_chars(text)?;
+        self.command(r#"{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}"#)?;
+        Ok(())
+    }
+
+    fn type_chars(&mut self, text: &str) -> Result<(), String> {
         for c in text.chars() {
             let (key, shift) = qcode(c).ok_or(format!("cannot type {c:?}"))?;
             let keys = if shift {
@@ -541,7 +568,6 @@ impl Qmp {
             self.command(&format!(r#"{{"execute":"send-key","arguments":{{"keys":{keys},"hold-time":30}}}}"#))?;
             sleep(Duration::from_millis(40));
         }
-        self.command(r#"{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}"#)?;
         Ok(())
     }
 }
@@ -567,6 +593,14 @@ fn qcode(c: char) -> Option<(String, bool)> {
         '(' => shifted("9"),
         ')' => shifted("0"),
         '@' => shifted("2"),
+        '|' => shifted("backslash"),
+        '~' => shifted("grave_accent"),
+        '_' => shifted("minus"),
+        '+' => shifted("equal"),
+        '<' => shifted("comma"),
+        '>' => shifted("dot"),
+        '*' => shifted("8"),
+        '#' => shifted("3"),
         _ => None,
     }
 }

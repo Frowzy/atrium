@@ -59,7 +59,7 @@ fn put_effect<D: BlockDevice>(v: &mut Vault<D>, id: Option<u64>, e: &Entry, seq:
 pub fn apply_ops<D: BlockDevice>(v: &mut Vault<D>, cs: &Changeset, actor: &str, cause: &str, time: u64) -> Result<(), String> {
     // Optimistic concurrency: refuse the whole changeset if anything moved.
     for op in &cs.ops {
-        if let Op::Set { id, version, .. } | Op::Delete { id, version } | Op::Append { id, version, .. } = op {
+        if let Op::Set { id, version, .. } | Op::Delete { id, version } | Op::Append { id, version, .. } | Op::Write { id, version, .. } = op {
             match v.latest(*id) {
                 Some(m) if m.version == *version && !m.deleted => {}
                 Some(_) => return Err(format!("object #{id} changed since it was read; read it again")),
@@ -70,7 +70,7 @@ pub fn apply_ops<D: BlockDevice>(v: &mut Vault<D>, cs: &Changeset, actor: &str, 
     for op in &cs.ops {
         let put = match op {
             Op::Create { .. } => materialize(op, None),
-            Op::Set { id, .. } | Op::Delete { id, .. } | Op::Append { id, .. } => {
+            Op::Set { id, .. } | Op::Delete { id, .. } | Op::Append { id, .. } | Op::Write { id, .. } => {
                 let (meta, content) = v.get(*id, None).map_err(err)?;
                 materialize(op, Some((&meta.ty, &meta.props, &content)))
             }

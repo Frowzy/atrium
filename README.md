@@ -93,11 +93,14 @@ DHCP, DNS, JSON/HTTP/SSE).
 | 2. Import | 500 files from a FAT stick in ~270 ms under one undoable cause |
 | 2.5 Measurement | Messy corpus with ground truth; 40 tasks; modelled folder-and-apps baseline; host simulator; QEMU harness with **39/39 results identical** to the simulator |
 | 3. Broker | Changes are atomic and journaled in the same commit; the warden server holds the Vault; taint; Ctrl+Alt+Enter consent chord that bypasses the conductor; journal and undo survive reboot; v2 import in mediad. QEMU harness **39/39 identical** to the simulator |
+| 4. Lenses | "Keep this" makes a lens (a saved, live view) that comes back after reboot with no model call; in-place note editor (Tab, type, Esc saves an undoable revision); `\| read` plus multi-statement changes for per-item work; habit streaks. QEMU harness **60/60 identical** |
 
-Headline (bench/results.md, oracle programs, KLM times):
-- Atrium takes ~1 step and ~16 s per task against ~28 steps and ~40 s.
-- With today's import it gets **fewer tasks right than folders** (20 vs 26 of 40).
-- With better local heuristics it gets 25, and with ideal enrichment 35.
+Headline (bench/results.md, 45 tasks, oracle programs, KLM times):
+- Atrium takes ~1 step and ~16 s per task against ~26 steps and ~32 s.
+- With the shipped import it **ties the folders** (30 vs 30 of 45).
+- With ideal enrichment it gets 41.
+- Before M1.3 the shipped import got 25.
+- Claude's own accuracy is still unmeasured (no API key).
 
 The spikes in docs/spikes/ explain what that means.
 

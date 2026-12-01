@@ -1,6 +1,6 @@
 # The Atrium benchmark
 
-40 realistic tasks over a messy 500-file "USB stick", run through Atrium and
+45 realistic tasks over a messy 500-file "USB stick", run through Atrium and
 through a modelled folder-and-apps desktop, both scored against ground truth.
 
 ```
@@ -31,8 +31,9 @@ cargo xtask sim [PROGRAM|undo]... # try programs by hand on the simulator (--png
 | Find | 8 |
 | Gather | 10 |
 | Aggregate | 8 |
-| Organise | 7 |
-| Track | 2 |
+| Organise | 8 |
+| Lens (kept views) | 3 |
+| Track | 3 |
 | Recover | 3 |
 | Share | 2 |
 
@@ -55,7 +56,8 @@ Vault log, after a real import (`lib/media`). It measures:
 `--qemu` checks that Atrium in QEMU produces the same results line for line.
 It uses the same programs and the same Vault engine, but goes through vaultd,
 mediad (FAT, v2 import), the warden broker, glass, IPC and TLS to the mock.
-Approvals are given with the real consent chord, sent over QMP.
+Approvals are given with the real consent chord, sent over QMP. Setups are
+typed as `/do PROGRAM`, and the editor is driven with Tab, typing and Esc.
 
 **An oracle: Claude's part.** `atrium:` lines hold the program a competent model
 would write, using only the Vault's schema (the variant `atrium[key]:` is

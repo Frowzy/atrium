@@ -71,8 +71,13 @@ pub enum Stage {
     Grid,
     Count,
     Total(String),
-    Group(String, Option<String>),
+    /// Per value of `key`: a count, and optionally a total and a streak
+    /// (consecutive days, ending at the group's latest date).
+    Group { key: String, total: Option<String>, streak: Option<String> },
     Open,
+    /// Gives the model the items' contents (up to 20, excerpts): the
+    /// deliberate path for per-item judgement. Everything else stays a summary.
+    Read,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -173,9 +178,9 @@ struct Parser {
     len: usize,
 }
 
-const KEYWORDS: [&str; 22] = [
+const KEYWORDS: [&str; 24] = [
     "where", "and", "sort", "asc", "desc", "limit", "in", "has", "missing", "set", "content", "update", "delete", "create",
-    "append", "table", "list", "grid", "count", "total", "group", "open",
+    "append", "table", "list", "grid", "count", "total", "group", "open", "read", "streak",
 ];
 
 impl Parser {
@@ -307,7 +312,7 @@ impl Parser {
     }
 
     fn stage(&mut self) -> Result<Stage, ParseError> {
-        let Some(Tok::Word(w)) = self.peek().cloned() else { return self.err("expected a view: table, list, grid, count, total, group or open") };
+        let Some(Tok::Word(w)) = self.peek().cloned() else { return self.err("expected a view: table, list, grid, count, total, group, open or read") };
         self.pos += 1;
         Ok(match w.as_str() {
             "table" => {
@@ -332,11 +337,21 @@ impl Parser {
             "count" => Stage::Count,
             "total" | "sum" => Stage::Total(self.key("a key to total")?),
             "group" => {
-                let k = self.key("a key to group by")?;
-                let t = if self.eat_word("total") { Some(self.key("a key to total")?) } else { None };
-                Stage::Group(k, t)
+                let key = self.key("a key to group by")?;
+                let (mut total, mut streak) = (None, None);
+                loop {
+                    if self.eat_word("total") {
+                        total = Some(self.key("a key to total")?);
+                    } else if self.eat_word("streak") {
+                        streak = Some(self.key("a date key for the streak")?);
+                    } else {
+                        break;
+                    }
+                }
+                Stage::Group { key, total, streak }
             }
             "open" => Stage::Open,
+            "read" => Stage::Read,
             other => return Err(ParseError { at: self.at(), message: format!("unknown view '{other}'") }),
         })
     }
@@ -345,7 +360,14 @@ impl Parser {
 /// "receipts" → "receipt".
 pub fn singular(t: &str) -> String {
     let t = t.to_lowercase();
-    if t.len() > 3 && t.ends_with('s') && !t.ends_with("ss") { t[..t.len() - 1].to_string() } else { t }
+    const ALREADY: [&str; 7] = ["lens", "news", "series", "status", "canvas", "bus", "gas"];
+    if ALREADY.contains(&t.as_str()) || t.len() <= 3 {
+        return t;
+    }
+    if t.ends_with("sses") || t.ends_with("ses") && ALREADY.contains(&&t[..t.len() - 2]) || t.ends_with("xes") {
+        return t[..t.len() - 2].to_string(); // glasses, lenses, boxes
+    }
+    if t.ends_with('s') && !t.ends_with("ss") { t[..t.len() - 1].to_string() } else { t }
 }
 
 pub fn parse(src: &str) -> Result<Program, ParseError> {
@@ -393,6 +415,54 @@ pub fn parse(src: &str) -> Result<Program, ParseError> {
         return p.err("a change cannot also have a view");
     }
     Ok(Program { query, stages, write })
+}
+
+/// Splits a program into statements at top-level `;` (not inside quotes)
+/// and parses each. More than one statement is allowed only for changes,
+/// which then become one changeset: one approval, one undo.
+pub fn parse_many(src: &str) -> Result<Vec<Program>, ParseError> {
+    let mut parts = Vec::new();
+    let (mut start, mut quoted, mut escaped) = (0, false, false);
+    for (i, c) in src.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ';' if !quoted => {
+                parts.push((start, &src[start..i]));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push((start, &src[start..]));
+    let parts: Vec<(usize, &str)> = parts.into_iter().filter(|(_, p)| !p.trim().is_empty()).collect();
+    let mut out = Vec::new();
+    for (at, part) in &parts {
+        let p = parse(part).map_err(|e| ParseError { at: e.at + at, message: e.message })?;
+        if parts.len() > 1 && p.write.is_none() {
+            return Err(ParseError { at: *at, message: "only changes can be combined with ';' (one read per call)".into() });
+        }
+        out.push(p);
+    }
+    if out.is_empty() {
+        return Err(ParseError { at: 0, message: "empty program".into() });
+    }
+    Ok(out)
+}
+
+/// Days since 1970 for "YYYY-MM-DD".
+pub fn day_number(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let (y, m, d): (i64, i64, i64) = (s[..4].parse().ok()?, s[5..7].parse().ok()?, s[8..10].parse().ok()?);
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    Some(era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468)
 }
 
 /// Parses "12.40", "-3", "1200.5" into hundredths.

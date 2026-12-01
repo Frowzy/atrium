@@ -159,6 +159,8 @@ fn draw_boot_frame(info: &BootInfo, acpi: &acpi::Acpi, now: time::DateTime, load
                 ("Boot".to_string(), format!("Ignition {loader_ms} ms · Keel {keel_ms} ms")),
             ],
             table: None,
+            pinned: false,
+            caret: None,
         }],
         prompt: String::new(),
         cursor: 0,

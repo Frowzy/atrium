@@ -137,6 +137,11 @@ pub mod ui {
     pub const COLUMN: u8 = 11;
     pub const CELL: u8 = 12;
     pub const FOOTER: u8 = 13;
+    /// The editor's caret in a text card: line and column.
+    pub const CARET_ROW: u8 = 14;
+    pub const CARET_COL: u8 = 15;
+    /// The card is a kept lens.
+    pub const PINNED: u8 = 16;
 
     pub const SPEAKER_YOU: u8 = 0;
     pub const SPEAKER_CLAUDE: u8 = 1;
@@ -241,6 +246,15 @@ pub mod warden {
     pub const SAVE: u8 = 0x87;
     /// The saved conversation of WORKSTREAM, in order → ITEMS (CONTENT each).
     pub const HISTORY: u8 = 0x88;
+    /// TEXT the person typed, if it is a Reflex built-in (undo, keep this,
+    /// open NAME, unpin NAME, /do PROGRAM…) → RESULT; FAILED if not local.
+    pub const LOCAL: u8 = 0x89;
+    /// Start editing the opened text object on the canvas → RESULT (TEXT = its title).
+    pub const EDIT: u8 = 0x8A;
+    /// A key for the editor: CODE (input key code) or CHAR → OK.
+    pub const KEY: u8 = 0x8B;
+    /// Stop editing, saving a revision if anything changed → RESULT.
+    pub const STOP: u8 = 0x8C;
 
     pub const RESULT: u8 = 0x90; // TEXT (for the model), LINE (benchmark), ERROR
     pub const OK: u8 = 0x91;
@@ -267,6 +281,8 @@ pub mod warden {
     pub const ACTOR: u8 = 16;
     pub const WORKSTREAM: u8 = 17;
     pub const ITEM: u8 = 18;
+    pub const CODE: u8 = 19;
+    pub const CHAR: u8 = 20;
 }
 
 pub mod vault {

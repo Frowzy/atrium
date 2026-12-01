@@ -156,3 +156,18 @@ Points 1, 2 (broker-level), 4 and 5 are implemented. Two deviations from the pla
 
 Point 3 (taint) lives in the broker. The broker sees every read the model's
 context could contain, so it can label the turn. Kernel labels remain M2.
+
+## As built in M1.4 (apps → lenses)
+- **Lenses are as described in §2:** a query plus a layout, stored as data,
+  live, and reopened with no model call.
+  - Every view starts temporary; "keep this [as NAME]" turns it into a lens.
+  - The text editor is the "system lens" for text: a save is a revision.
+- **Computed fields stay declarative.** Streaks are a `group` option, not code.
+- **Actions are still spoken, not tapped.** "Did my workout" creates a habit
+  entry through Claude or `/do`, and the habits lens updates itself. Lens
+  buttons wait for pointer input.
+- **The per-item path** that §1 left open is now explicit. `| read` is the
+  only way item contents reach the model, and per-item changes are
+  `;`-separated statements forming one changeset. The cost shows in the
+  benchmark: Claude received 23× less data than a function-call API, down
+  from 41× once one task reads 20 notes.
