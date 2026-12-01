@@ -115,6 +115,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nvme"
+version = "0.1.0"
+dependencies = [
+ "rt",
+]
+
+[[package]]
 name = "proto"
 version = "0.1.0"
 
@@ -161,6 +168,7 @@ dependencies = [
 name = "vaultd"
 version = "0.1.0"
 dependencies = [
+ "nvme",
  "rt",
  "shell",
  "vault",

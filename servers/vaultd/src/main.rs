@@ -15,36 +15,68 @@ use virtio::blk::Blk;
 
 rt::entry!(main);
 
-struct Disk(Blk);
+/// The Vault's disk: NVMe on real machines, virtio-blk in plain QEMU.
+enum Disk {
+    Virtio(Blk),
+    Nvme(nvme::Nvme),
+}
 
 impl BlockDevice for Disk {
     fn sectors(&self) -> u64 {
-        self.0.sectors
+        match self {
+            Disk::Virtio(b) => b.sectors,
+            Disk::Nvme(n) => n.sectors,
+        }
     }
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), vault::Error> {
-        self.0.read(sector, buf).map_err(|_| vault::Error::Io)
+        match self {
+            Disk::Virtio(b) => b.read(sector, buf).map_err(|_| vault::Error::Io),
+            Disk::Nvme(n) => n.read(sector, buf).map_err(|_| vault::Error::Io),
+        }
     }
     fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), vault::Error> {
-        self.0.write(sector, buf).map_err(|_| vault::Error::Io)
+        match self {
+            Disk::Virtio(b) => b.write(sector, buf).map_err(|_| vault::Error::Io),
+            Disk::Nvme(n) => n.write(sector, buf).map_err(|_| vault::Error::Io),
+        }
     }
     fn flush(&mut self) -> Result<(), vault::Error> {
-        self.0.flush().map_err(|_| vault::Error::Io)
+        match self {
+            Disk::Virtio(b) => b.flush().map_err(|_| vault::Error::Io),
+            Disk::Nvme(n) => n.flush().map_err(|_| vault::Error::Io),
+        }
     }
 }
 
 fn main(mut boot: Bootstrap) {
     let dev = boot.take("device").expect("no vault disk");
     let clients: Vec<Handle> = (0..8).filter_map(|i| boot.take(&alloc::format!("client{i}"))).collect();
-    let mut blk = match Blk::open(dev) {
-        Ok(b) => b,
-        Err(e) => {
-            println!("vaultd: disk setup failed: {e:?}");
-            return;
+    let is_nvme = rt::pci::info(dev).is_ok_and(|(_, _, class, sub)| (class, sub) == (0x01, 0x08));
+    let (mut disk, serial) = if is_nvme {
+        match nvme::Nvme::open(dev) {
+            Ok(n) => {
+                println!("vaultd: NVMe controller ready: {} sectors of 512 bytes", n.sectors);
+                let serial = n.serial.clone();
+                (Disk::Nvme(n), serial)
+            }
+            Err(e) => {
+                println!("vaultd: NVMe setup failed: {e:?}");
+                return;
+            }
+        }
+    } else {
+        match Blk::open(dev) {
+            Ok(mut b) => {
+                let serial = b.id();
+                (Disk::Virtio(b), serial)
+            }
+            Err(e) => {
+                println!("vaultd: disk setup failed: {e:?}");
+                return;
+            }
         }
     };
-    let serial = blk.id();
     let t0 = rt::now_us();
-    let mut disk = Disk(blk);
     // An encrypted vault (or a new one, when asked to encrypt) waits locked
     // for its passphrase, which reaches us only from the broker.
     let encrypt = boot.config_str("vault.encrypt").is_some();

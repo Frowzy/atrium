@@ -22,6 +22,7 @@ members = [
     "lib/elf",
     "lib/fat",
     "lib/media",
+    "lib/nvme",
     "lib/shell",
     "lib/gfx",
     "lib/heap",

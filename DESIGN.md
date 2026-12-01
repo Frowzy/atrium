@@ -643,3 +643,28 @@ week, even on a budget. Every number here is an upper bound on Claude's part.
 3. **The vault test oracle extends to a "nothing in plaintext on disk"
    check**, in unit tests and on the real QEMU disk image. A cheap test that
    would have caught a leaky format immediately.
+
+### After M2.3: the Vault on NVMe (Dec 2026)
+**What we learned**
+1. **A narrow storage interface made the swap almost free.** The Vault only
+   needs `sectors`, `read`, `write` and `flush`, so moving it to NVMe was a
+   250-line driver and a two-way enum in vaultd. The Vault format, the
+   encryption and every test above it were untouched. This is the payoff of
+   "no filesystem": there's no block layer to port.
+2. **The driver worked on its first boot against QEMU's NVMe model.** Writing
+   from the specification and testing against an independent implementation
+   (the same habit as FAT and TLS) keeps plumbing boring. The real risk is
+   physical controllers, which the model can't stand in for.
+3. **Crash tests belong in the system harness, not only in unit tests.** The
+   Vault's unit tests already cut power mid-flush on a simulated disk.
+   `cargo xtask powercut` now kills QEMU at spread-out points of a real
+   import and checks that the Vault reopens, keeps a whole prefix of the
+   import, and takes new writes. It found no storage bug. It did expose a
+   product gap: an interrupted import starts again and duplicates what it had
+   already stored.
+4. **Aim fault injection at events, not at the clock.** The first version cut
+   at fixed times after typing "import". Two of six cuts came before
+   anything was written and two after the import had finished, so only two
+   tested anything. Starting the clock when the first batch is stored put six
+   of eight cuts mid-import. The same will apply to cutting power during an
+   export or an unlock.

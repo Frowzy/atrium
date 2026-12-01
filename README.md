@@ -68,6 +68,12 @@ cargo xtask bench
 cargo xtask bench --qemu
 ```
 
+Crash Atrium partway through imports, with the Vault on NVMe, and check that it recovers:
+
+```bash
+cargo xtask powercut --nvme --rounds 8
+```
+
 `--interactive` keeps QEMU running; `--net` adds a virtio-net card (QEMU user
 networking); `--ca-file`/`--api-key-*` pass dev-only blobs through QEMU fw_cfg — they
 are never written into the image.
@@ -113,6 +119,7 @@ The spikes in docs/spikes/ explain what that means.
 |---|---|
 | 1. Export | `export <query>` copies objects onto the USB stick under `Atrium export/`. It always needs the Seal and is journaled as external (it can't be undone, and the timeline says so). After the QEMU run, the harness reads the stick back with mtools and checks it with fsck.fat |
 | 2. Encryption | The Vault seals every record with AES-256-GCM under a key derived (PBKDF2) from a passphrase typed into the Seal: keys go keyboard → broker, never to the conductor or Claude. In QEMU, neither the conversation nor the passphrase appears on the disk image or in the log (`cargo xtask run --encrypt`) |
+| 3. NVMe | A minimal NVMe driver (`lib/nvme`: one polled queue pair, PRP lists) holds the Vault when the machine has an NVMe drive. In QEMU's NVMe model the whole benchmark matches the simulator (`cargo xtask bench --qemu --nvme`), and encryption works unchanged. `cargo xtask powercut --nvme` kills QEMU partway through imports: every time, the Vault reopened with exactly what was committed before the cut and took new writes |
 
 ## Known limits (M0)
 

@@ -6,6 +6,8 @@
 //!   cargo xtask provenance            fail if any non-workspace crate is in Cargo.lock
 //!   cargo xtask sim [PROGRAM]...      run the shell on Linux, no QEMU (see sim.rs)
 //!   cargo xtask bench [options]       run the benchmark (see bench.rs, bench/README.md)
+//!   cargo xtask powercut [--nvme] [--rounds N]
+//!                                     crash QEMU mid-import N times; the Vault must recover
 //!
 //! run options:
 //!   --expect TEXT     wait for TEXT on the serial log (repeatable, in order)
@@ -16,9 +18,11 @@
 //!   --key NAME        press one key (QEMU qcode: tab, esc, …)
 //!   --keys TEXT       type TEXT without pressing Enter
 //!   --after TEXT      wait for TEXT after typing (repeatable)
+//!   --cut MS          wait MS milliseconds, then kill QEMU outright (a crash); ends the run
 //!   --interactive     keep running until QEMU exits (no expectations)
 //!   --mock            serve a local mock of the Messages API and point Atrium at it
 //!   --fresh-vault     start with an empty Vault disk (it persists across runs otherwise)
+//!   --nvme            the Vault disk is an NVMe controller (else virtio-blk)
 //!   --encrypt         a fresh Vault disk is encrypted (the passphrase is typed at boot)
 //!   --media           attach a writable FAT16 stick image holding the 500-file test corpus
 //!                     (rebuilt each run with mkfs.fat and mcopy; exports land on it)
@@ -67,8 +71,9 @@ fn main() -> ExitCode {
         Some("provenance") => provenance(),
         Some("sim") => sim::main(&args[1..]),
         Some("bench") => bench::main(&args[1..]),
+        Some("powercut") => build().and_then(|_| powercut(&args[1..])),
         _ => {
-            eprintln!("usage: cargo xtask <build|run|test|provenance|sim|bench> [options]");
+            eprintln!("usage: cargo xtask <build|run|test|provenance|sim|bench|powercut> [options]");
             return ExitCode::from(2);
         }
     };
@@ -191,6 +196,9 @@ enum Step {
     Key(String),
     /// Type text without pressing Enter.
     Keys(String),
+    /// Wait this many milliseconds, then kill QEMU outright (SIGKILL): a
+    /// crash at an arbitrary point. Ends the run.
+    Cut(u64),
 }
 
 struct RunOptions {
@@ -205,6 +213,8 @@ struct RunOptions {
     fw_cfg: Vec<(String, PathBuf)>,
     fresh_vault: bool,
     media: bool,
+    /// The Vault disk is an NVMe controller instead of virtio-blk.
+    nvme: bool,
 }
 
 fn parse_run(args: &[String]) -> Result<RunOptions, String> {
@@ -220,6 +230,7 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
         fw_cfg: vec![],
         fresh_vault: false,
         media: false,
+        nvme: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -230,9 +241,11 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
             "--chord" => o.steps.push(Step::Chord),
             "--key" => o.steps.push(Step::Key(val()?)),
             "--keys" => o.steps.push(Step::Keys(val()?)),
+            "--cut" => o.steps.push(Step::Cut(val()?.parse().map_err(|_| "--cut needs milliseconds")?)),
             "--mock" => o.mock = true,
             "--fresh-vault" => o.fresh_vault = true,
             "--media" => o.media = true,
+            "--nvme" => o.nvme = true,
             "--encrypt" => {
                 // Dev only: ask for an encrypted Vault on a fresh disk.
                 let dir = root().join("target/run");
@@ -276,6 +289,76 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
         o.steps.push(Step::Expect("Keel up".into()));
     }
     Ok(o)
+}
+
+/// `cargo xtask powercut`: crash Atrium partway through an import, again
+/// and again at different points, and check after each crash that the Vault
+/// opens, holds a whole prefix of the import, takes new writes, and survives
+/// another reboot with them.
+fn powercut(args: &[String]) -> Result<(), String> {
+    let nvme = args.iter().any(|a| a == "--nvme");
+    let rounds: u64 = args.iter().position(|a| a == "--rounds").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(6);
+    let serial = root().join("target/run/serial.log");
+    let boot = |steps: &[&str]| -> Result<String, String> {
+        let mut a: Vec<String> = steps.iter().map(|s| s.to_string()).collect();
+        if nvme {
+            a.push("--nvme".into());
+        }
+        run(&a)?;
+        let log = fs::read_to_string(&serial).map_err(|e| e.to_string())?;
+        for bad in ["commit failed", "import failed", "Corrupt", "vault unreachable"] {
+            if log.contains(bad) {
+                return Err(format!("saw {bad:?} in the system log"));
+            }
+        }
+        Ok(log)
+    };
+    // "vaultd: vault open on "…": N objects, …"
+    let objects = |log: &str| -> Option<u64> {
+        let at = log.find("vault open on")?;
+        let rest = &log[at..];
+        let rest = &rest[rest.find(": ")? + 2..];
+        rest.split_whitespace().next()?.parse().ok()
+    };
+    // "bench: result view n=… value=K …" from `/do * where source ~ media | count`.
+    let count = |log: &str| -> Option<u64> {
+        let at = log.rfind("bench: result")?;
+        let line = log[at..].lines().next()?;
+        line.split_whitespace().find_map(|w| w.strip_prefix("value=")).and_then(|n| n.parse().ok())
+    };
+    let mut table = Vec::new();
+    for round in 0..rounds {
+        // Spread the cuts over the import's writes, from the moment the first
+        // batch is stored (the writes take about half a second in TCG).
+        let cut = (round * 619 % 700).to_string();
+        println!("== round {}: power cut {cut} ms after the first batch is stored ==", round + 1);
+        let log = boot(&["--media", "--fresh-vault", "--timeout", "120", "--expect", "attached (500 files)", "--type", "import", "--expect", "importing: first", "--cut", &cut])?;
+        let finished = log.contains("mediad: imported 500 files");
+        // After the crash: the Vault opens, and the import is a whole prefix.
+        let log = boot(&["--media", "--timeout", "180", "--expect", "vault open on", "--expect", "attached (500 files)", "--type", "/do * where source ~ media | count", "--expect", "bench: result"])?;
+        let before = objects(&log).ok_or("no \"vault open\" line after the crash")?;
+        let kept = count(&log).ok_or("no count after the crash")?;
+        if kept > 500 || (finished && kept != 500) {
+            return Err(format!("round {}: {kept} imported objects after the crash (finished: {finished})", round + 1));
+        }
+        // It still takes writes: import again, then reboot and count.
+        let log = boot(&["--media", "--timeout", "180", "--expect", "vault open on", "--expect", "attached (500 files)", "--type", "import", "--expect", "conductor: imported 500 files"])?;
+        let _ = log;
+        let log = boot(&["--media", "--timeout", "180", "--expect", "vault open on", "--expect", "attached (500 files)", "--type", "/do * where source ~ media | count", "--expect", "bench: result"])?;
+        let after = objects(&log).ok_or("no \"vault open\" line after the second import")?;
+        let total = count(&log).ok_or("no count after the second import")?;
+        if total != kept + 500 || after < before + 500 {
+            return Err(format!("round {}: {kept} + 500 imported objects became {total} ({before} → {after} objects)", round + 1));
+        }
+        table.push((cut, finished, before, kept, total));
+    }
+    println!("\npower cuts ({}):", if nvme { "Vault on NVMe" } else { "Vault on virtio-blk" });
+    println!("  cut after first batch   import finished   objects at reopen   imported kept   after re-import");
+    for (cut, finished, before, kept, total) in &table {
+        println!("  {cut:>18} ms   {:<17} {before:>17}   {kept:>13}   {total:>15}", if *finished { "yes" } else { "no" });
+    }
+    println!("all {} rounds recovered", table.len());
+    Ok(())
 }
 
 const MOCK_PORT: u16 = 18443;
@@ -379,7 +462,11 @@ fn run_qemu(o: &RunOptions) -> Result<(), String> {
         f.set_len(64 << 20).map_err(|e| e.to_string())?;
     }
     cmd.args(["-drive", &format!("if=none,id=vault,format=raw,file={}", vault.display())]);
-    cmd.args(["-device", "virtio-blk-pci,drive=vault,disable-legacy=on,serial=atrium-vault,addr=0x8"]);
+    if o.nvme {
+        cmd.args(["-device", "nvme,drive=vault,serial=atrium-nvme,addr=0x8"]);
+    } else {
+        cmd.args(["-device", "virtio-blk-pci,drive=vault,disable-legacy=on,serial=atrium-vault,addr=0x8"]);
+    }
     if o.media {
         let media = root().join("target/media");
         let n = corpus::build(&media)?;
@@ -471,6 +558,13 @@ fn supervise(child: &mut Child, o: &RunOptions, serial: &Path, qmp: &Path, start
                         q.type_chars(text)?;
                         println!("  ⌨ typed {text:?}");
                         phase += 1;
+                    }
+                    Step::Cut(ms) => {
+                        sleep(Duration::from_millis(*ms));
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        println!("  ✂ cut the power after {ms} ms ({:.2}s)", start.elapsed().as_secs_f64());
+                        return Ok(());
                     }
                     Step::Chord => {
                         let q = connect_qmp(&mut qmp_conn, qmp)?;

@@ -95,8 +95,13 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
 
     let mut conductor_handles = vec![("ui", ui_conductor), ("input", events_conductor)];
 
-    // vaultd: the first modern virtio disk holds the Vault.
-    let disks: Vec<&Arc<PciDevice>> = devices.iter().filter(|d| d.vendor == 0x1AF4 && d.device == 0x1042).collect();
+    // vaultd: an NVMe disk holds the Vault if there is one, else the first
+    // modern virtio disk. The next virtio disk is the USB-stick stand-in.
+    let mut disks: Vec<&Arc<PciDevice>> = devices.iter().filter(|d| d.vendor == 0x1AF4 && d.device == 0x1042).collect();
+    if let Some(n) = devices.iter().find(|d| d.class == 0x01 && d.subclass == 0x08) {
+        kprintln!("NVMe controller {:04x}:{:04x} holds the Vault", n.vendor, n.device);
+        disks.insert(0, n);
+    }
     let have_vault = match disks.first().and_then(|d| device_handle(d)) {
         Some(dev) => {
             // Dev builds may ask for an encrypted Vault on a fresh disk.

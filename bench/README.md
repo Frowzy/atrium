@@ -6,6 +6,7 @@ through a modelled folder-and-apps desktop, both scored against ground truth.
 ```
 cargo xtask bench                 # host simulator, three import strategies → bench/results.md
 cargo xtask bench --qemu          # the same tasks typed into Atrium in QEMU → bench/qemu.md
+cargo xtask bench --qemu --nvme   # the same, with the Vault on QEMU's NVMe controller
 cargo xtask sim [PROGRAM|undo]... # try programs by hand on the simulator (--png, --import)
 ```
 

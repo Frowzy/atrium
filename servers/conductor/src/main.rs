@@ -296,7 +296,12 @@ impl Conductor {
                 self.medium = Some((label, files, bytes));
             }
             m::PROGRESS => {
-                self.task = Some(format!("importing {}/{} ⟳", r.u64(m::DONE).unwrap_or(0), r.u64(m::FILES).unwrap_or(0)));
+                let (done, files) = (r.u64(m::DONE).unwrap_or(0), r.u64(m::FILES).unwrap_or(0));
+                if self.task.as_deref().is_some_and(|t| t.starts_with("importing 0/")) {
+                    // The first batch is in the Vault (the power-cut test starts its clock here).
+                    println!("conductor: importing: first {done} of {files} files stored");
+                }
+                self.task = Some(format!("importing {done}/{files} ⟳"));
                 self.update_status();
             }
             m::IMPORTED => {
