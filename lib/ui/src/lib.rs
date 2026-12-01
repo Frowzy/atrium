@@ -315,7 +315,7 @@ fn col_widths(t: &Table) -> Vec<usize> {
 fn card_width(card: &Card, fonts: &Fonts, u: i32) -> i32 {
     let adv = fonts.small.advance();
     let chars = match &card.table {
-        Some(t) => col_widths(t).iter().map(|w| w + 2).sum::<usize>(),
+        Some(t) => col_widths(t).iter().map(|w| w + 2).sum::<usize>().max(t.footer.as_ref().map_or(0, |f| f.chars().count().min(72))),
         None => {
             card.rows.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0) + 2 + card.rows.iter().map(|(_, v)| v.chars().count()).max().unwrap_or(8)
         }
@@ -422,8 +422,10 @@ fn draw_seal(model: &Model, fonts: &mut Fonts, s: &mut Surface, l: &Layout) {
     let rw = fonts.small.text_width(&right);
     let mut rx = l.canvas.right() - rw;
     fonts.small.draw_text(s, rx, ty, &right, theme::SEAL_SOFT);
-    let first = model.timeline.len().saturating_sub(6);
-    for (i, m) in model.timeline.iter().enumerate().skip(first).rev() {
+    // Six entries; while scrubbing, the window follows the cursor.
+    let end = model.cursor_mark.map_or(model.timeline.len(), |c| (c + 2).min(model.timeline.len()));
+    let first = end.saturating_sub(6);
+    for (i, m) in model.timeline.iter().enumerate().take(end).skip(first).rev() {
         let selected = model.cursor_mark == Some(i);
         let max = if selected { 40 } else { 16 };
         let mut label: String = m.label.chars().take(max).collect();

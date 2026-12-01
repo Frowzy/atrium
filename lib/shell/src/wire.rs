@@ -93,3 +93,50 @@ pub fn entry(e: &Entry) -> Vec<u8> {
 pub fn read_entry(data: &[u8]) -> Option<Entry> {
     Some(Entry::from_props(&props(&Reader::new(data)?)))
 }
+
+const DIFF_KIND: u8 = 11;
+const CONTENT_CHANGED: u8 = 12;
+const BEFORE: u8 = 13;
+const AFTER: u8 = 14;
+
+pub fn diff(d: &crate::diff::Diff) -> Vec<u8> {
+    use crate::diff::Kind;
+    let kind = match d.kind {
+        Kind::Created => 1,
+        Kind::Deleted => 2,
+        Kind::Changed => 3,
+        Kind::Restored => 4,
+    };
+    let mut w = Writer::new(0).u64(ID, d.id).str(TEXT, &d.title).u8(DIFF_KIND, kind).u8(CONTENT_CHANGED, d.content as u8);
+    for (k, a, b) in &d.props {
+        w = w.str(KEY, k).str(BEFORE, a).str(AFTER, b);
+    }
+    w.finish()
+}
+
+pub fn read_diff(data: &[u8]) -> Option<crate::diff::Diff> {
+    use crate::diff::Kind;
+    let r = Reader::new(data)?;
+    let kind = match r.u8(DIFF_KIND)? {
+        1 => Kind::Created,
+        2 => Kind::Deleted,
+        4 => Kind::Restored,
+        _ => Kind::Changed,
+    };
+    let mut props = Vec::new();
+    let (mut k, mut a) = (None, None);
+    for (tag, v) in r.fields() {
+        let s = String::from_utf8_lossy(v).into_owned();
+        match tag {
+            KEY => k = Some(s),
+            BEFORE => a = Some(s),
+            AFTER => {
+                if let (Some(key), Some(before)) = (k.take(), a.take()) {
+                    props.push((key, before, s));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(crate::diff::Diff { id: r.u64(ID).unwrap_or(0), title: r.string(TEXT), kind, props, content: r.u8(CONTENT_CHANGED) == Some(1) })
+}

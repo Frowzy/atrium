@@ -556,3 +556,21 @@ with a number attached.
   lens (alternatives.md §2), now built.
 - **"Damage-tracked compositor" stays dropped.** Full redraws were fine for
   every scenario here.
+
+### After M1.5: the Seal (Dec 2026)
+**What we learned**
+1. **The diff is the consent.** A summary line ("delete 15 receipts") asks for
+   trust; a list of the 15 receipts by name lets the person check. Computing it
+   cost nothing: a proposal is diffed against current rows, and a past entry
+   against the Vault's own version history.
+2. **Redo had a silent bug before this checkpoint.** Undoing an undo restored
+   the data but left the original entry marked "undone", so the timeline lied.
+   Fixed in the store, and therefore persistent, with a reboot test.
+3. **One prompt in 46 tasks** is far below the habituation threshold, but only
+   because M1 has no external effects. The number will rise with e-mail and
+   payments. It is the one to watch.
+
+**Reversals**
+- **The timeline is navigated by keyboard ("history"), not by clicking the
+  strip.** There is no pointer yet, and the keyboard path made it testable in
+  QEMU.

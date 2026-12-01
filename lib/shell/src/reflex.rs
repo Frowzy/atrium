@@ -24,6 +24,8 @@ pub enum Local {
     Unpin(String),
     /// "/do PROGRAM": the person runs a program themselves.
     Do(String),
+    /// "history": scrub the Seal timeline with the arrow keys.
+    History,
     Program(String),
 }
 
@@ -59,6 +61,9 @@ impl Reflex {
         let t = normalize(text);
         if matches!(t.as_str(), "keep this" | "keep it" | "pin this" | "keep that") {
             return Some(Local::Keep(None));
+        }
+        if matches!(t.as_str(), "history" | "show history" | "timeline" | "show the timeline" | "what changed") {
+            return Some(Local::History);
         }
         match t.as_str() {
             "undo" | "undo that" | "undo it" | "revert that" | "take that back" => return Some(Local::Undo),

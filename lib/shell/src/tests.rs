@@ -389,3 +389,58 @@ fn tools_accept_multi_statement_changes() {
     assert!(matches!(out, Outcome::Applied { objects: 3, .. }), "{out:?}");
     assert!(tools::run(&mut sh, &mut v, "vault_query", &input, 0).is_error(), "a change is not a read");
 }
+
+#[test]
+fn the_seal_shows_exactly_what_a_change_will_do() {
+    let mut v = sample();
+    let mut sh = Shell::new("ws");
+    let out = sh.run(&mut v, "delete receipt where merchant ~ taxi", "claude", None, false, 0);
+    assert!(matches!(out, Outcome::NeedsApproval { objects: 2, .. }));
+    let (summary, reason, diffs) = sh.proposal(&mut v).unwrap();
+    assert_eq!(summary, "delete 2 receipts");
+    assert!(reason.contains("deletes 2"));
+    let lines: Vec<String> = diffs.iter().map(|d| d.line()).collect();
+    assert!(lines.contains(&"“2026-07-14 Taxi Lisboa”: deleted".to_string()), "{lines:?}");
+    sh.reject();
+    // A tainted change previews its values too.
+    sh.tainted = true;
+    sh.run(&mut v, "update receipt where merchant ~ bakery set category=food, amount=4.20", "claude", None, false, 1);
+    let (_, _, diffs) = sh.proposal(&mut v).unwrap();
+    assert_eq!(diffs[0].line(), "“2026-07-15 Corner Bakery”: amount 4.10 → 4.20, category = food");
+}
+
+#[test]
+fn scrubbing_undoes_and_redoes_any_entry_and_survives_a_reboot() {
+    let mut v = sample();
+    let mut sh = Shell::new("ws");
+    sh.run(&mut v, "append note where title = \"Garden 4\" \"Water daily.\"", "claude", None, false, 0);
+    sh.run(&mut v, "update receipt where merchant ~ taxi set category=transport", "claude", None, false, 1);
+    // What each entry did, from the Vault's history.
+    let lines: Vec<String> = v.diff("ws/c1").unwrap().iter().map(|d| d.line()).collect();
+    assert_eq!(lines, vec!["“Garden 4”: text changed".to_string()]);
+    assert_eq!(v.diff("ws/c2").unwrap().len(), 2);
+    // Scrub back one entry and undo it; the later change survives.
+    assert!(sh.scrub_start());
+    sh.scrub_move(-1);
+    assert_eq!(sh.scrub_selected().unwrap().cause, "ws/c1");
+    assert!(matches!(sh.scrub_act(&mut v, 2), Outcome::Undone { reverted: 1, .. }));
+    let note = v.rows(Some("note")).unwrap()[0].id;
+    assert_eq!(v.content(note).unwrap(), b"Planted garlic.");
+    assert_eq!(v.rows(Some("receipt")).unwrap().iter().filter(|r| r.prop("category") == Some("transport")).count(), 2);
+    // Enter again on the same (now undone) entry redoes it.
+    assert!(matches!(sh.scrub_act(&mut v, 3), Outcome::Undone { .. }));
+    assert_eq!(v.content(note).unwrap(), b"Planted garlic.\nWater daily.\n");
+    assert_eq!(sh.journal.find("ws/c1").unwrap().undone_by, None, "redone");
+    // The journal agrees after a reboot.
+    let mut v = Vault::open(v.into_device(), 8).unwrap();
+    let mut sh = Shell::new("ws");
+    sh.load(&mut v).unwrap();
+    assert_eq!(sh.journal.find("ws/c1").unwrap().undone_by, None);
+    assert!(sh.journal.find("ws/undo3").unwrap().undone_by.is_some());
+}
+
+#[test]
+fn diffs_survive_the_wire() {
+    let d = diff::Diff { id: 9, title: "Garden 4".into(), kind: diff::Kind::Changed, props: vec![("title".into(), "".into(), "Garden".into())], content: true };
+    assert_eq!(wire::read_diff(&wire::diff(&d)).unwrap(), d);
+}

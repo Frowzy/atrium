@@ -94,6 +94,7 @@ DHCP, DNS, JSON/HTTP/SSE).
 | 2.5 Measurement | Messy corpus with ground truth; 40 tasks; modelled folder-and-apps baseline; host simulator; QEMU harness with **39/39 results identical** to the simulator |
 | 3. Broker | Changes are atomic and journaled in the same commit; the warden server holds the Vault; taint; Ctrl+Alt+Enter consent chord that bypasses the conductor; journal and undo survive reboot; v2 import in mediad. QEMU harness **39/39 identical** to the simulator |
 | 4. Lenses | "Keep this" makes a lens (a saved, live view) that comes back after reboot with no model call; in-place note editor (Tab, type, Esc saves an undoable revision); `\| read` plus multi-statement changes for per-item work; habit streaks. QEMU harness **60/60 identical** |
+| 5. Seal | The Seal shows the exact per-object effect before you approve; "history" scrubs the timeline by keyboard (←/→, Enter undoes or redoes, Esc); redo survives reboot. QEMU harness **69/69 identical** |
 
 Headline (bench/results.md, 45 tasks, oracle programs, KLM times):
 - Atrium takes ~1 step and ~16 s per task against ~26 steps and ~32 s.

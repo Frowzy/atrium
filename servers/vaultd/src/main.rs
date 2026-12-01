@@ -206,6 +206,16 @@ fn handle(v: &mut Vault<Disk>, data: &[u8]) -> (Vec<u8>, bool) {
             },
             None => (err(req, "malformed entry"), false),
         },
+        msg::DIFF => match shell::Store::diff(v, r.str(msg::CAUSE).unwrap_or("")) {
+            Ok(diffs) => {
+                let mut w = Writer::new(msg::RESULTS).u32(msg::REQ, req);
+                for d in &diffs {
+                    w = w.bytes(msg::ITEM, &shell::wire::diff(d));
+                }
+                (w.finish(), false)
+            }
+            Err(e) => (err_text(req, &e), false),
+        },
         msg::JOURNAL => match shell::Store::journal(v) {
             Ok(entries) => {
                 let mut w = Writer::new(msg::RESULTS).u32(msg::REQ, req);

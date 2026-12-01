@@ -25,6 +25,8 @@
 #   @reflex: the request is answered on the machine (no model): keep this,
 #            open/unpin a lens, undo. @edit TEXT: the person presses Tab, types
 #            TEXT in the opened note, and presses Esc (the in-place editor).
+#            @scrub N: "history", ← N times, Enter (undo, or redo if it was
+#            undone), Esc: the Seal timeline, from the keyboard.
 #   recover: yes = also check that undo restores the exact prior state.
 #
 # Today is 2026-12-01, so "last summer" is June–August 2026.
@@ -375,13 +377,21 @@ score: exists * = 0
 base: go Imported; trash
 
 [U03] recover
-say: (picks the garden-note edit in the Seal timeline, after other changes)
+say: history
 setup: append note where title = "Garden 4" "Water the tomatoes daily."
 setup: update receipt where merchant ~ taxi set category=transport
-atrium: @undo-entry 1
+atrium: @scrub 1
 truth: note where path = "Notes/Garden 4.md"
 score: exists note where text ~ "water the tomatoes daily" = 0
 score: exists receipt where category = transport > 0
+base: go Notes; filter-name "garden 4"; pick; edit 26
+
+[U04] recover
+say: undo
+setup: append note where title = "Garden 4" "Water the tomatoes daily."
+atrium: @reflex ;; @scrub 1
+truth: note where path = "Notes/Garden 4.md"
+score: content note where title = "Garden 4" ~ "Water the tomatoes daily."
 base: go Notes; filter-name "garden 4"; pick; edit 26
 
 ## Share (export)

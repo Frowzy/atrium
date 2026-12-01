@@ -55,6 +55,32 @@ fn put_effect<D: BlockDevice>(v: &mut Vault<D>, id: Option<u64>, e: &Entry, seq:
     Ok(())
 }
 
+/// What `cause` did to each object it touched: the state before its first
+/// version under that cause against the state after its last.
+pub fn diff_of<D: BlockDevice>(v: &mut Vault<D>, cause: &str) -> Result<Vec<crate::diff::Diff>, String> {
+    let mut ids: Vec<u64> = v.changes_by(cause).into_iter().map(|(id, _)| id).collect();
+    ids.dedup();
+    let mut out = Vec::new();
+    for id in ids {
+        let hist: Vec<vault::VersionMeta> = v.history(id).to_vec();
+        let Some(first) = hist.iter().position(|m| m.cause == cause) else { continue };
+        let last = hist.iter().rposition(|m| m.cause == cause).unwrap();
+        let after = &hist[last];
+        let after_content = v.get(id, Some(after.version)).map_err(err)?.1;
+        let before = if first == 0 { None } else { Some(&hist[first - 1]) };
+        let before_content = match before {
+            Some(b) => v.get(id, Some(b.version)).map_err(err)?.1,
+            None => Vec::new(),
+        };
+        out.push(crate::diff::compare(
+            id,
+            before.map(|b| (b.props.as_slice(), b.deleted, before_content.as_slice())),
+            (after.props.as_slice(), after.deleted, after_content.as_slice()),
+        ));
+    }
+    Ok(out)
+}
+
 /// Applies a changeset's operations to a Vault without committing.
 pub fn apply_ops<D: BlockDevice>(v: &mut Vault<D>, cs: &Changeset, actor: &str, cause: &str, time: u64) -> Result<(), String> {
     // Optimistic concurrency: refuse the whole changeset if anything moved.
@@ -123,12 +149,26 @@ impl<D: BlockDevice> Store for Vault<D> {
                 t.undone_by = Some(effect.cause.clone());
                 put_effect(v, Some(id), &t, None)?;
             }
+            // Undoing an undo is a redo: the entry it had undone is live again.
+            let redone: Vec<(u64, Entry)> = v
+                .query(&Query { ty: Some(JOURNAL_TYPE.into()), conds: alloc::vec![vault::Cond::Eq("undone_by".into(), target.cause.clone())], ..Default::default() })
+                .into_iter()
+                .map(|(id, m)| (id, Entry::from_props(&m.props)))
+                .collect();
+            for (id, mut e) in redone {
+                e.undone_by = None;
+                put_effect(v, Some(id), &e, None)?;
+            }
             Ok((r.reverted as u32, r.conflicts as u32))
         })
     }
 
     fn record(&mut self, effect: &Entry) -> Result<(), String> {
         atomically(self, |v| put_effect(v, None, effect, None))
+    }
+
+    fn diff(&mut self, cause: &str) -> Result<Vec<crate::diff::Diff>, String> {
+        diff_of(self, cause)
     }
 
     fn journal(&mut self) -> Result<Vec<Entry>, String> {

@@ -11,6 +11,7 @@ extern crate alloc;
 
 pub mod broker;
 pub mod change;
+pub mod diff;
 pub mod editor;
 pub mod query;
 pub mod reflex;
@@ -125,6 +126,8 @@ pub trait Store {
     fn record(&mut self, effect: &Entry) -> Result<(), String>;
     /// The journal, oldest first.
     fn journal(&mut self) -> Result<Vec<Entry>, String>;
+    /// What the change made under `cause` did to each object.
+    fn diff(&mut self, cause: &str) -> Result<Vec<diff::Diff>, String>;
 }
 
 /// True for objects whose content came from outside the person's own things
@@ -147,7 +150,7 @@ pub fn plural(ty: &str, n: usize) -> String {
 pub enum Outcome {
     Shown(View),
     Applied { cause: String, summary: String, objects: usize },
-    NeedsApproval { summary: String, reason: String },
+    NeedsApproval { summary: String, reason: String, objects: usize },
     Denied(String),
     Undone { cause: String, summary: String, reverted: u32, conflicts: u32 },
     /// Nothing changed (e.g. the editor closed without edits).
@@ -163,7 +166,7 @@ impl Outcome {
             Outcome::Applied { cause, summary, objects } => {
                 format!("Applied: {summary} ({objects} object{}), as change {cause}. The person can undo it in one step.", if *objects == 1 { "" } else { "s" })
             }
-            Outcome::NeedsApproval { summary, reason } => {
+            Outcome::NeedsApproval { summary, reason, .. } => {
                 format!("Waiting for the person's approval in the Seal: {summary} ({reason}). Do not repeat the request.")
             }
             Outcome::Denied(why) => format!("Refused by policy: {why}."),
@@ -198,6 +201,8 @@ pub struct Shell {
     pub tainted: bool,
     /// The text object being edited on the canvas, if any.
     pub editing: Option<editor::Editor>,
+    /// Scrubbing the timeline: the selected journal entry.
+    pub scrub: Option<usize>,
     pending: Option<Pending>,
     seq: u32,
 }
@@ -212,6 +217,7 @@ impl Shell {
             canvas: Vec::new(),
             tainted: false,
             editing: None,
+            scrub: None,
             pending: None,
             seq: 0,
         }
@@ -256,6 +262,47 @@ impl Shell {
 
     pub fn pending(&self) -> Option<(&str, &str)> {
         self.pending.as_ref().map(|p| (p.cs.summary.as_str(), p.reason.as_str()))
+    }
+
+    /// The pending change, object by object, as the Seal shows it before the
+    /// person approves: (summary, reason, what happens to each object).
+    pub fn proposal(&self, store: &mut dyn Store) -> Option<(String, String, Vec<diff::Diff>)> {
+        let p = self.pending.as_ref()?;
+        let mut rows = store.rows(None).unwrap_or_default();
+        rows.extend(store.rows(Some(LENS_TYPE)).unwrap_or_default());
+        Some((p.cs.summary.clone(), p.reason.clone(), diff::preview(&p.cs, &rows)))
+    }
+
+    /// Starts scrubbing the timeline at the newest entry.
+    pub fn scrub_start(&mut self) -> bool {
+        self.scrub = self.journal.entries.len().checked_sub(1);
+        self.scrub.is_some()
+    }
+
+    pub fn scrub_move(&mut self, delta: i32) {
+        if let Some(i) = self.scrub {
+            let n = self.journal.entries.len() as i32;
+            self.scrub = Some((i as i32 + delta).clamp(0, n - 1) as usize);
+        }
+    }
+
+    pub fn scrub_selected(&self) -> Option<&Entry> {
+        self.scrub.and_then(|i| self.journal.entries.get(i))
+    }
+
+    pub fn scrub_end(&mut self) {
+        self.scrub = None;
+    }
+
+    /// Enter on the selected entry: undo it, or redo it if it was undone
+    /// (by undoing its undo). The cursor stays where it is.
+    pub fn scrub_act(&mut self, store: &mut dyn Store, time: u64) -> Outcome {
+        let Some(e) = self.scrub_selected().cloned() else { return Outcome::Error(String::from("nothing selected")) };
+        let target = e.undone_by.clone().unwrap_or(e.cause.clone());
+        let keep = self.scrub;
+        let out = self.undo(store, Some(&target), time);
+        self.scrub = keep;
+        out
     }
 
     /// Records an effect made elsewhere (e.g. an import) so it can be undone.
@@ -307,9 +354,9 @@ impl Shell {
         match decision {
             Decision::Deny(why) => Outcome::Denied(why),
             Decision::Ask(reason) => {
-                let summary = cs.summary.clone();
+                let (summary, objects) = (cs.summary.clone(), cs.objects());
                 self.pending = Some(Pending { cs, agent: agent.into(), reason: reason.clone() });
-                Outcome::NeedsApproval { summary, reason }
+                Outcome::NeedsApproval { summary, reason, objects }
             }
             Decision::Auto => self.apply(store, cs, agent, "automatic (within the delegation)", time),
         }
@@ -495,7 +542,7 @@ impl Shell {
             Local::Unpin(name) => return self.unpin(store, &name, time),
             Local::Do(p) => self.run(store, &p, agent, None, false, time),
             Local::Program(p) => self.run(store, &p, "reflex", None, false, time),
-            Local::Import => return None,
+            Local::Import | Local::History => return None,
         })
     }
 
@@ -537,6 +584,10 @@ impl Shell {
         match store.revert(&target, &effect) {
             Ok((reverted, conflicts)) => {
                 self.journal.mark_undone(&target.cause, &new_cause);
+                // Undoing an undo is a redo: the entry it had undone is live again.
+                for e in self.journal.entries.iter_mut().filter(|e| e.undone_by.as_deref() == Some(target.cause.as_str())) {
+                    e.undone_by = None;
+                }
                 effect.objects = reverted as usize;
                 self.journal.push(effect);
                 self.refresh(store);
@@ -614,7 +665,7 @@ pub fn result_line(out: &Outcome, rows: &[Row]) -> String {
             format!("view n={} value={value} digest={}", v.ids.len(), digest(&v.ids))
         }
         Outcome::Applied { objects, .. } => format!("applied n={objects}"),
-        Outcome::NeedsApproval { .. } => String::from("approval"),
+        Outcome::NeedsApproval { objects, .. } => format!("approval n={objects}"),
         Outcome::Undone { reverted, conflicts, .. } => format!("undone n={reverted} conflicts={conflicts}"),
         Outcome::Denied(_) => String::from("denied"),
         Outcome::Unchanged(_) => String::from("unchanged"),

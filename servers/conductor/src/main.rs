@@ -53,6 +53,8 @@ struct Conductor {
     last: Option<warden::Reply>,
     /// Keys go to the Prompt, or to the editor on the canvas (Tab switches).
     editing: bool,
+    /// Keys go to the Seal timeline ("history": ←/→, Enter, Esc).
+    scrubbing: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,6 +111,7 @@ fn main(mut boot: Bootstrap) {
         programs: Vec::new(),
         last: None,
         editing: false,
+        scrubbing: false,
     };
     c.restore_conversation();
     c.refresh_context();
@@ -347,6 +350,16 @@ impl Conductor {
                 }
                 _ => self.ui.add(Speaker::System, "There is no drive attached to import from."),
             },
+            Local::History => {
+                let Some(w) = self.warden.as_mut() else { return false };
+                let reply = w.ask(wmsg::SCRUB, |b| b);
+                self.ui.add(Speaker::System, &reply.text);
+                if !reply.error {
+                    self.scrubbing = true;
+                    println!("conductor: scrubbing the timeline (←/→, Enter undoes or redoes, Esc)");
+                    self.ui.prompt_focus(&self.prompt, false);
+                }
+            }
             Local::Approve => {
                 // Words can't approve: only the chord, which never reaches us.
                 println!("conductor: typed approval ignored (only the consent chord approves)");
@@ -395,6 +408,28 @@ impl Conductor {
             self.ui.add(Speaker::System, &format!("Editing “{}”. Tab or Esc saves and returns to the Prompt.", reply.text));
         }
         self.ui.prompt_focus(&self.prompt, !self.editing);
+    }
+
+    /// While scrubbing, arrows move through the timeline and Enter acts.
+    fn scrub_input(&mut self, r: &Reader) {
+        let Some(w) = self.warden.as_mut() else { return };
+        if r.kind != input::KEY || r.u32(input::PRESSED).unwrap_or(0) == 0 {
+            return;
+        }
+        let code = r.u32(input::CODE).unwrap_or(0) as u16;
+        if code == input::KEY_ESC || code == input::KEY_TAB {
+            let _ = w.call(wmsg::SCRUB_END, |b| b);
+            self.scrubbing = false;
+            println!("conductor: scrubbing done");
+            self.ui.prompt_focus(&self.prompt, true);
+            return;
+        }
+        let reply = w.ask(wmsg::SCRUB_KEY, |b| b.u32(wmsg::CODE, code as u32));
+        self.ui.clear();
+        self.ui.add(Speaker::System, reply.text.lines().next().unwrap_or(""));
+        if code == input::KEY_ENTER {
+            println!("bench: result {}", reply.line);
+        }
     }
 
     /// While editing, keys go to the broker's editor, not the Prompt.
@@ -531,6 +566,10 @@ impl Conductor {
             self.editor_input(&r);
             return;
         }
+        if self.scrubbing {
+            self.scrub_input(&r);
+            return;
+        }
         match r.kind {
             input::TEXT => {
                 for ch in r.str(input::CHAR).unwrap_or("").chars() {
@@ -558,7 +597,7 @@ impl Conductor {
                     _ => false,
                 };
                 if changed {
-                    self.ui.prompt(&self.prompt);
+                    self.ui.prompt_focus(&self.prompt, !self.editing && !self.scrubbing);
                 }
             }
             _ => {}

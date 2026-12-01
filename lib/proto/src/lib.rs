@@ -255,6 +255,12 @@ pub mod warden {
     pub const KEY: u8 = 0x8B;
     /// Stop editing, saving a revision if anything changed → RESULT.
     pub const STOP: u8 = 0x8C;
+    /// Start scrubbing the Seal timeline at the newest entry → RESULT.
+    pub const SCRUB: u8 = 0x8D;
+    /// A key while scrubbing: CODE (←/→/↑/↓ move, Enter undoes or redoes) → RESULT.
+    pub const SCRUB_KEY: u8 = 0x8E;
+    /// Stop scrubbing → OK.
+    pub const SCRUB_END: u8 = 0x8F;
 
     pub const RESULT: u8 = 0x90; // TEXT (for the model), LINE (benchmark), ERROR
     pub const OK: u8 = 0x91;
@@ -301,6 +307,8 @@ pub mod vault {
     pub const RECORD: u8 = 0x58;
     /// The journal, oldest first → RESULTS with ITEM = entry.
     pub const JOURNAL: u8 = 0x59;
+    /// What CAUSE did to each object → RESULTS with ITEM = diff.
+    pub const DIFF: u8 = 0x5A;
     // Replies; every reply carries REQ.
     pub const OK: u8 = 0x60; // ID, VERSION (put) | COUNT, CONFLICTS (revert) | stats fields
     pub const OBJECT: u8 = 0x61; // ID, VERSION, TYPE, KEY/VALUE*, CONTENT, ACTOR, CAUSE, TIME, DELETED

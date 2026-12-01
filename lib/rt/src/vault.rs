@@ -189,6 +189,13 @@ impl VaultClient {
         Ok((r.u32(msg::COUNT).unwrap_or(0), r.u32(msg::CONFLICTS).unwrap_or(0)))
     }
 
+    /// What `cause` did to each object (shell::wire diff encodings).
+    pub fn diff(&mut self, cause: &str) -> Result<Vec<Vec<u8>>, String> {
+        let data = self.call(msg::DIFF, |w| w.str(msg::CAUSE, cause))?;
+        let r = Reader::new(&data).unwrap();
+        Ok(r.fields().filter(|(t, _)| *t == msg::ITEM).map(|(_, v)| v.to_vec()).collect())
+    }
+
     pub fn record(&mut self, entry: &[u8]) -> Result<(), String> {
         self.call(msg::RECORD, |w| w.bytes(msg::ENTRY, entry)).map(|_| ())
     }

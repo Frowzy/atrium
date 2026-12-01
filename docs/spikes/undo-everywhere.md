@@ -96,6 +96,6 @@ Add a diff preview before any claim that it raises delegation.
 
 **Follow-ups.**
 1. ~~A changeset request in vaultd, for true atomicity.~~ Done in M1.3.
-2. A diff preview per entry.
+2. ~~A diff preview per entry.~~ Done in M1.5: History card per entry, Proposed card before approval, plus keyboard scrubbing with undo and redo.
 3. The human study above.
 4. External effects shown as "irreversible" in the timeline.

@@ -59,6 +59,9 @@ impl Store for RemoteStore<'_> {
     fn journal(&mut self) -> Result<Vec<Entry>, String> {
         Ok(self.0.journal()?.iter().filter_map(|e| shell::wire::read_entry(e)).collect())
     }
+    fn diff(&mut self, cause: &str) -> Result<Vec<shell::diff::Diff>, String> {
+        Ok(self.0.diff(cause)?.iter().filter_map(|d| shell::wire::read_diff(d)).collect())
+    }
 }
 
 struct Warden {
@@ -214,6 +217,34 @@ impl Warden {
                 let out = self.shell.end_edit(&mut RemoteStore(&mut self.vault), now);
                 self.result(req, &out)
             }
+            msg::SCRUB => {
+                let out = if self.shell.scrub_start() {
+                    Outcome::Unchanged(self.scrub_text())
+                } else {
+                    Outcome::Error(String::from("nothing has happened yet"))
+                };
+                self.result(req, &out)
+            }
+            msg::SCRUB_KEY => {
+                let out = match r.u32(msg::CODE).map(|c| c as u16) {
+                    Some(input::KEY_ENTER) => self.shell.scrub_act(&mut RemoteStore(&mut self.vault), now),
+                    Some(input::KEY_LEFT | input::KEY_UP) => {
+                        self.shell.scrub_move(-1);
+                        Outcome::Unchanged(self.scrub_text())
+                    }
+                    Some(input::KEY_RIGHT | input::KEY_DOWN) => {
+                        self.shell.scrub_move(1);
+                        Outcome::Unchanged(self.scrub_text())
+                    }
+                    _ => Outcome::Unchanged(self.scrub_text()),
+                };
+                self.result(req, &out)
+            }
+            msg::SCRUB_END => {
+                self.shell.scrub_end();
+                self.draw();
+                ok
+            }
             msg::SCHEMA => {
                 let rows = RemoteStore(&mut self.vault).rows(None).unwrap_or_default();
                 Writer::new(msg::RESULT).u32(msg::REQ, req).str(msg::TEXT, &shell::tools::schema(&rows)).finish()
@@ -277,12 +308,47 @@ impl Warden {
     }
 
     /// The canvas (newest views, then the Vault card) and the Seal.
-    fn draw(&mut self) {
-        let views: Vec<View> = self.shell.canvas.iter().take(3).cloned().collect();
-        for (i, v) in views.iter().enumerate() {
-            self.send(card(i as u32, v));
+    /// One line about the selected timeline entry.
+    fn scrub_text(&self) -> String {
+        match (self.shell.scrub, self.shell.scrub_selected()) {
+            (Some(i), Some(e)) => format!(
+                "{} of {}: {} — {}",
+                i + 1,
+                self.shell.journal.entries.len(),
+                e.summary,
+                if e.undone_by.is_some() { "undone (Enter redoes)" } else { "Enter undoes" }
+            ),
+            _ => String::from("no history"),
         }
-        let n = views.len() as u32;
+    }
+
+    fn draw(&mut self) {
+        let mut n = 0u32;
+        // The Seal's proposal: exactly what the pending change would do.
+        if let Some((summary, reason, diffs)) = self.shell.proposal(&mut RemoteStore(&mut self.vault)) {
+            let footer = format!("{reason} · Ctrl+Alt+Enter approves · say “reject” to decline");
+            self.send(text_card(n, &format!("Proposed: {summary}"), diffs.iter().map(|d| d.line()), Some(footer), true));
+            n += 1;
+        }
+        // Scrubbing: what the selected entry did, from the Vault's history.
+        if let Some(e) = self.shell.scrub_selected().cloned() {
+            let diffs = RemoteStore(&mut self.vault).diff(&e.cause).unwrap_or_default();
+            let mut lines = alloc::vec![
+                format!("by {} · {}", e.agent, e.decision),
+                match &e.undone_by {
+                    Some(by) => format!("undone ({by}): Enter redoes it"),
+                    None => format!("{} object{}: Enter undoes it", e.objects, if e.objects == 1 { "" } else { "s" }),
+                },
+            ];
+            lines.extend(diffs.iter().map(|d| d.line()));
+            self.send(text_card(n, &format!("History: {}", e.summary), lines.into_iter(), Some(String::from("←/→ move · Enter undo or redo · Esc done")), true));
+            n += 1;
+        }
+        let views: Vec<View> = self.shell.canvas.iter().take(3usize.saturating_sub(n as usize)).cloned().collect();
+        for v in &views {
+            self.send(card(n, v));
+            n += 1;
+        }
         if let Ok((objects, versions, used, capacity)) = self.vault.stats() {
             let w = Writer::new(ui::SET_CARD)
                 .u32(ui::INDEX, n)
@@ -313,8 +379,26 @@ impl Warden {
         for e in &self.shell.journal.entries {
             w = w.str(ui::TEXT, &e.summary).u8(ui::FLAG, e.undone_by.is_some() as u8);
         }
+        if let Some(i) = self.shell.scrub {
+            w = w.u32(ui::CURSOR, i as u32);
+        }
         self.send(w.finish());
     }
+}
+
+/// A card of text lines (the Seal's proposal, a history entry).
+fn text_card(index: u32, title: &str, lines: impl Iterator<Item = String>, footer: Option<String>, alert: bool) -> Vec<u8> {
+    let mut w = Writer::new(ui::SET_CARD).u32(ui::INDEX, index).str(ui::TITLE, title).str(ui::COLUMN, "");
+    for l in lines.take(14) {
+        w = w.str(ui::CELL, &l);
+    }
+    if let Some(f) = footer {
+        w = w.str(ui::FOOTER, &f);
+    }
+    if alert {
+        w = w.u8(ui::PINNED, 1);
+    }
+    w.finish()
 }
 
 /// A view as a canvas card.

@@ -97,13 +97,13 @@ fn truth_rows(truth: &HashMap<String, Truth>, media: &Path) -> Vec<Row> {
 enum Action {
     Program(String),
     Undo,
-    /// Undo the n-th change of this task's setup from the Seal timeline.
-    UndoEntry(usize),
     Unsupported(String),
     /// The request is answered on the machine (Reflex), with no model call.
     Reflex,
     /// The person presses Tab, types this in the opened note, presses Esc.
     Edit(String),
+    /// "history", ← n times, Enter (undo or redo that entry), Esc.
+    Scrub(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -140,14 +140,14 @@ fn parse_actions(s: &str) -> Vec<Action> {
         .map(|a| {
             if a == "undo" {
                 Action::Undo
-            } else if let Some(n) = a.strip_prefix("@undo-entry ") {
-                Action::UndoEntry(n.trim().parse().unwrap_or(1))
             } else if let Some(r) = a.strip_prefix("unsupported:") {
                 Action::Unsupported(r.trim().into())
             } else if a == "@reflex" {
                 Action::Reflex
             } else if let Some(t) = a.strip_prefix("@edit ") {
                 Action::Edit(t.into())
+            } else if let Some(n) = a.strip_prefix("@scrub ") {
+                Action::Scrub(n.trim().parse().unwrap_or(1))
             } else {
                 Action::Program(a.into())
             }
@@ -222,6 +222,8 @@ pub struct Run {
     pub keys: usize,
     pub seconds: f64,
     pub model_calls: usize,
+    /// Times the person had to approve in the Seal.
+    pub seal_prompts: usize,
     pub exec_ms: f64,
     /// Bytes returned to the model, and what a conventional function-call
     /// API would have returned (every selected row as JSON).
@@ -273,7 +275,6 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
             other => run.note = format!("setup failed: {other:?}"),
         }
     }
-    let setup_entries: Vec<String> = sh.journal.entries.iter().skip(1).map(|e| e.cause.clone()).collect();
     let actions = task
         .variants
         .iter()
@@ -301,6 +302,22 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
                 Some(out) => out,
                 None => Outcome::Error(String::from("not a Reflex request")),
             },
+            Action::Scrub(n) => {
+                // "history" + Enter, ← n times, Enter, Esc: no model, no mouse.
+                if run.model_calls == 0 && actions.len() == 1 {
+                    run.steps = 0;
+                    run.keys = 0;
+                    secs = M;
+                }
+                run.steps += n + 3;
+                run.keys += 8 + n + 2;
+                secs += M + (8 + n + 2) as f64 * K + M;
+                sh.scrub_start();
+                sh.scrub_move(-(*n as i32));
+                let out = sh.scrub_act(&mut v, 10);
+                sh.scrub_end();
+                out
+            }
             Action::Edit(text) => {
                 // Tab, the text, Esc: the person edits in place.
                 run.steps += 2;
@@ -315,14 +332,6 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
                     }
                     Err(e) => Outcome::Error(e),
                 }
-            }
-            Action::UndoEntry(n) => {
-                // Open the Seal timeline, pick the entry, confirm with the chord.
-                run.keys = 2;
-                run.steps = 3;
-                secs = M + 2.0 * (P + 2.0 * B) + 2.0 * K + M;
-                let cause = setup_entries.get(n - 1).cloned().unwrap_or_default();
-                sh.undo(&mut v, Some(&cause), 10)
             }
             Action::Program(p) => {
                 run.model_calls += 1;
@@ -342,6 +351,7 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
                 }
                 if let Outcome::NeedsApproval { .. } = out {
                     // The person reads the Seal and presses the consent chord.
+                    run.seal_prompts += 1;
                     run.steps += 1;
                     run.keys += 2;
                     secs += M + 2.0 * K;
@@ -803,8 +813,8 @@ fn render(table: &[Row3], imports: &[Import], notes: &[String], latency: f64) ->
     let _ = writeln!(s, "{n} tasks over the 500-file corpus. Read bench/README.md before quoting any number: Claude's part is an **oracle** (the program a competent model would write), so Atrium's scores are upper bounds; times are **KLM-GOMS estimates** with an **assumed** {latency:.1} s per model call.\n");
     let _ = writeln!(s, "Import strategies:\n{}\n", notes.join("\n"));
     let _ = writeln!(s, "## Summary\n");
-    let _ = writeln!(s, "| | tasks done right | median time (s) | mean steps | mean keystrokes | model calls | undo restores exactly |");
-    let _ = writeln!(s, "|---|---|---|---|---|---|---|");
+    let _ = writeln!(s, "| | tasks done right | median time (s) | mean steps | mean keystrokes | model calls | Seal prompts | undo restores exactly |");
+    let _ = writeln!(s, "|---|---|---|---|---|---|---|---|");
     let med = |mut xs: Vec<f64>| -> f64 {
         xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
         if xs.is_empty() { 0.0 } else { xs[xs.len() / 2] }
@@ -815,17 +825,18 @@ fn render(table: &[Row3], imports: &[Import], notes: &[String], latency: f64) ->
         let sup: Vec<&&Run> = runs.iter().filter(|r| r.supported).collect();
         let undo: Vec<bool> = runs.iter().filter_map(|r| r.undo_exact).collect();
         format!(
-            "{ok}/{} ({} unsupported) | {:.1} | {:.1} | {:.0} | {} | {}",
+            "{ok}/{} ({} unsupported) | {:.1} | {:.1} | {:.0} | {} | {} | {}",
             runs.len(),
             unsup,
             med(sup.iter().map(|r| r.seconds).collect()),
             sup.iter().map(|r| r.steps as f64).sum::<f64>() / sup.len().max(1) as f64,
             sup.iter().map(|r| r.keys as f64).sum::<f64>() / sup.len().max(1) as f64,
             sup.iter().map(|r| r.model_calls).sum::<usize>(),
+            sup.iter().map(|r| r.seal_prompts).sum::<usize>(),
             if undo.is_empty() { String::from("n/a") } else { format!("{}/{}", undo.iter().filter(|x| **x).count(), undo.len()) }
         )
     };
-    let _ = writeln!(s, "| Folder-and-apps baseline (modelled) | {} |", summarize(table.iter().map(|r| &r.base).collect()).replace("| 0 |", "| — |"));
+    let _ = writeln!(s, "| Folder-and-apps baseline (modelled) | {} |", summarize(table.iter().map(|r| &r.base).collect()).replace("| 0 | 0 |", "| — | — |"));
     for how in imports {
         let runs: Vec<&Run> = table.iter().filter_map(|r| r.atrium.iter().find(|(h, _)| h == how).map(|(_, x)| x)).collect();
         if runs.is_empty() {
@@ -960,6 +971,7 @@ enum Input {
     Say(String),
     Chord,
     Edit(String),
+    Scrub(usize),
 }
 
 /// `cargo xtask bench --qemu`: the same tasks, typed into Atrium running in
@@ -992,7 +1004,7 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
             .unwrap_or_default();
         // Claude's programs, Reflex and the editor; Seal-timeline clicks are
         // covered by the simulator only.
-        if actions.is_empty() || !actions.iter().all(|a| matches!(a, Action::Program(_) | Action::Reflex | Action::Edit(_))) {
+        if actions.is_empty() || !actions.iter().all(|a| matches!(a, Action::Program(_) | Action::Reflex | Action::Edit(_) | Action::Scrub(_) | Action::Undo)) {
             continue;
         }
         // Setups: the person types them as programs ("/do …").
@@ -1010,6 +1022,18 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
                     last = Some(shell::tools::run(&mut sh, &mut v, if is_write { "vault_change" } else { "vault_query" }, &input, 1));
                 }
                 Action::Reflex => last = reflex.lookup(&t.say).and_then(|l| sh.local(&mut v, l, "reflex", 1)),
+                Action::Undo => last = Some(sh.undo(&mut v, None, 1)),
+                Action::Scrub(n) => {
+                    if let Some(out) = last.take() {
+                        inputs.push((t.id.clone(), Input::Say(t.say.clone()), line(&out, &mut v)));
+                        said = true;
+                    }
+                    sh.scrub_start();
+                    sh.scrub_move(-(*n as i32));
+                    let out = sh.scrub_act(&mut v, 1);
+                    sh.scrub_end();
+                    inputs.push((t.id.clone(), Input::Scrub(*n), line(&out, &mut v)));
+                }
                 Action::Edit(text) => {
                     if !said {
                         inputs.push((t.id.clone(), Input::Say(t.say.clone()), line(last.as_ref().unwrap(), &mut v)));
@@ -1026,6 +1050,7 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
                 _ => {}
             }
         }
+        let _ = said;
         if let Some(out) = last {
             inputs.push((t.id.clone(), Input::Say(t.say.clone()), line(&out, &mut v)));
             if matches!(out, Outcome::NeedsApproval { .. }) {
@@ -1059,6 +1084,14 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
             // Approval is the chord, never typed words.
             Input::Chord => run_args.push("--chord".into()),
             Input::Edit(text) => run_args.extend(["--key".into(), "tab".into(), "--keys".into(), text.clone(), "--key".into(), "esc".into()]),
+            Input::Scrub(n) => {
+                run_args.extend(["--type".into(), "history".into(), "--after".into(), "scrubbing the timeline".into()]);
+                for _ in 0..*n {
+                    run_args.extend(["--key".into(), "left".into()]);
+                }
+                run_args.extend(["--key".into(), "ret".into(), "--after".into(), "bench: result".into(), "--key".into(), "esc".into(), "--after".into(), "scrubbing done".into()]);
+                continue;
+            }
         }
         run_args.extend(["--after".into(), "bench: result".into()]);
     }
@@ -1092,6 +1125,7 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
             Input::Say(t) => t.replace('|', "\\|"),
             Input::Chord => String::from("Ctrl+Alt+Enter"),
             Input::Edit(t) => format!("Tab, “{t}”, Esc"),
+            Input::Scrub(n) => format!("“history”, ← ×{n}, Enter, Esc"),
         };
         let _ = writeln!(s, "| {id} | {typed} | `{want}` | `{g}` | {} |", if g == want { "✓" } else { "✗" });
     }
