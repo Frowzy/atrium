@@ -171,6 +171,14 @@ impl<D: BlockDevice> Store for Vault<D> {
         diff_of(self, cause)
     }
 
+    fn keep(&mut self, ty: &str, props: &[(String, String)]) -> Result<(), String> {
+        atomically(self, |v| {
+            v.put(Change { ty: ty.into(), props: props.to_vec(), actor: String::from("broker"), cause: String::from("bookkeeping"), ..Default::default() })
+                .map_err(err)?;
+            Ok(())
+        })
+    }
+
     fn journal(&mut self) -> Result<Vec<Entry>, String> {
         let mut rows: Vec<(String, Entry)> = self
             .query(&Query { ty: Some(JOURNAL_TYPE.into()), ..Default::default() })

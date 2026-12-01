@@ -22,6 +22,10 @@
 #            edit N · create N · app · export · mail · trash (delete a folder) ·
 #            like TASK (a sheet saved by that earlier task: what it held then)
 #   setup:   a program the person ran before the task (each is one change or view).
+#   learn:   PHRASE => PROGRAM: an earlier request Claude answered with that
+#            program (Reflex may learn it as a template).
+#   @say TEXT: the person types TEXT (Reflex, or Claude answering it as the
+#            task with that `say:`).
 #   @reflex: the request is answered on the machine (no model): keep this,
 #            open/unpin a lens, undo. @edit TEXT: the person presses Tab, types
 #            TEXT in the opened note, and presses Esc (the in-place editor).
@@ -393,6 +397,52 @@ atrium: @reflex ;; @scrub 1
 truth: note where path = "Notes/Garden 4.md"
 score: content note where title = "Garden 4" ~ "Water the tomatoes daily."
 base: go Notes; filter-name "garden 4"; pick; edit 26
+
+## Workstreams
+
+[K01] workstream
+say: new workstream Taxes
+setup: append note where title = "Garden 4" "Water the tomatoes daily."
+atrium: @reflex ;; @say file every taxi receipt under transport ;; @say switch to Spark ;; @say undo
+truth: receipt where merchant ~ taxi
+score: exists receipt where category = transport > 0
+score: exists note where text ~ "water the tomatoes daily" = 0
+base: search taxi; open; tag; go Notes; filter-name "garden 4"; pick; edit 26
+
+[K02] workstream
+say: new workstream Receipts
+atrium: @reflex ;; @say /do update workstream where title = Receipts set types=receipt ;; @say add "water the tomatoes daily" to my Garden 4 note ;; @say switch to Spark
+truth: note where path = "Notes/Garden 4.md"
+score: exists note where text ~ "water the tomatoes daily" = 0
+score: exists workstream where types = receipt = 1
+base: app; edit 10
+
+## Reflex (learned phrasings)
+
+[R01] reflex
+say: my bakery receipts from this year
+learn: my taxi receipts from this year => receipt where merchant ~ taxi and when in 2026 and missing duplicate_of sort date | table date merchant amount
+atrium: @reflex
+truth: receipt where merchant ~ bakery and date in 2026 and missing dup_of
+score: set
+base: search bakery; open
+
+[R02] reflex
+say: show last summer's receipts as a table
+learn: show last summer's receipts as a table => receipt where when in 2026-06..2026-08 and missing duplicate_of sort date | table date merchant amount | total amount
+atrium: @reflex
+truth: receipt where date in 2026-06..2026-08 and missing dup_of
+score: set
+score: total amount
+base: search summer; like G01
+
+[R03] reflex
+say: receipts for taxis this year
+learn: my taxi receipts from this year => receipt where merchant ~ taxi and when in 2026 and missing duplicate_of sort date | table date merchant amount
+atrium: receipt where merchant ~ taxi and when in 2026 and missing duplicate_of sort date | table date merchant amount
+truth: receipt where merchant ~ taxi and date in 2026 and missing dup_of
+score: set
+base: search taxi; open
 
 ## Share (export)
 

@@ -245,6 +245,10 @@ so they are upper bounds for Atrium.
     ahead at 10 s per call (~23 s).
   - Steps: ~1 against ~28.
   - Wrong-object rate on writes: unmeasured until the real model runs.
+  - Since M1.6, Reflex covers repeats and one-word variations locally (8 of 48
+    tasks with no model call). It doesn't cover paraphrases, so "the 20 most
+    frequent tasks" in the kill criterion depends on how people actually
+    rephrase. That needs usage data.
 - **Surfaces instead of apps** (as of M1.4).
   - Recurring tasks: a kept lens reopens with no model call and is live
     (L02 ✓ with ideal enrichment; ✗ on v1/v2 for import reasons).

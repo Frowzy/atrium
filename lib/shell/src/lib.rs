@@ -11,6 +11,7 @@ extern crate alloc;
 
 pub mod broker;
 pub mod change;
+pub mod desk;
 pub mod diff;
 pub mod editor;
 pub mod query;
@@ -128,6 +129,9 @@ pub trait Store {
     fn journal(&mut self) -> Result<Vec<Entry>, String>;
     /// What the change made under `cause` did to each object.
     fn diff(&mut self, cause: &str) -> Result<Vec<diff::Diff>, String>;
+    /// Keeps a bookkeeping object (a learned phrasing): not a change to the
+    /// person's things, so not journaled.
+    fn keep(&mut self, ty: &str, props: &[(String, String)]) -> Result<(), String>;
 }
 
 /// True for objects whose content came from outside the person's own things
@@ -155,6 +159,8 @@ pub enum Outcome {
     Undone { cause: String, summary: String, reverted: u32, conflicts: u32 },
     /// Nothing changed (e.g. the editor closed without edits).
     Unchanged(String),
+    /// Now working in another workstream.
+    Switched { name: String, created: bool },
     Error(String),
 }
 
@@ -174,6 +180,7 @@ impl Outcome {
                 format!("Undid “{summary}”: {reverted} object(s) restored, {conflicts} left alone because they changed later.")
             }
             Outcome::Unchanged(why) => String::from(why.as_str()),
+            Outcome::Switched { name, created } => format!("{} workstream “{name}”.", if *created { "Started" } else { "Switched to" }),
             Outcome::Error(e) => format!("Error: {e}"),
         }
     }
@@ -192,7 +199,6 @@ struct Pending {
 pub struct Shell {
     pub workstream: String,
     pub journal: Journal,
-    pub reflex: reflex::Reflex,
     pub delegation: Delegation,
     /// The canvas, newest first: the current state of the work.
     pub canvas: Vec<View>,
@@ -212,7 +218,6 @@ impl Shell {
         Shell {
             workstream: workstream.into(),
             journal: Journal::default(),
-            reflex: reflex::Reflex::default(),
             delegation: Delegation::workstream(workstream),
             canvas: Vec::new(),
             tainted: false,
@@ -223,9 +228,11 @@ impl Shell {
         }
     }
 
-    /// Picks up the journal kept in the Vault (after a reboot).
+    /// Picks up this workstream's journal and policy from the Vault.
     pub fn load(&mut self, store: &mut dyn Store) -> Result<usize, String> {
-        self.journal.entries = store.journal()?;
+        let ws = self.workstream.clone();
+        self.journal.entries = store.journal()?.into_iter().filter(|e| e.intent == ws).collect();
+        self.load_policy(store);
         let prefix = format!("{}/", self.workstream);
         for e in &self.journal.entries {
             if let Some(rest) = e.cause.strip_prefix(&prefix) {
@@ -234,6 +241,20 @@ impl Shell {
             }
         }
         Ok(self.journal.entries.len())
+    }
+
+    /// The workstream's policy (its object's may_delete, max_objects, types,
+    /// keys), over the defaults. Only the person, with the chord, changes it.
+    pub fn load_policy(&mut self, store: &mut dyn Store) {
+        let mut d = Delegation::workstream(&self.workstream);
+        if let Some(w) = store.rows(Some(WORKSTREAM_TYPE)).unwrap_or_default().into_iter().find(|r| r.get("title").as_deref() == Some(self.workstream.as_str())) {
+            let list = |k: &str| w.prop(k).map(|v| v.split(',').map(|x| String::from(x.trim())).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+            d.delete = w.prop("may_delete") == Some("yes");
+            d.max_objects = w.prop("max_objects").and_then(|v| v.parse().ok()).unwrap_or(d.max_objects);
+            d.types = list("types");
+            d.keys = list("keys");
+        }
+        self.delegation = d;
     }
 
     /// A new request from the person: taint from the last turn ends here.
@@ -377,13 +398,15 @@ impl Shell {
         });
     }
 
-    /// The pinned lenses, as (id, title, program).
-    fn lenses(store: &mut dyn Store) -> Vec<(u64, String, String)> {
+    /// This workstream's pinned lenses, as (id, title, program).
+    fn lenses(&self, store: &mut dyn Store) -> Vec<(u64, String, String)> {
+        let ws = self.workstream.as_str();
         let mut out: Vec<(u64, String, String)> = store
             .rows(Some(LENS_TYPE))
             .unwrap_or_default()
             .into_iter()
             .filter(|r| r.prop("pinned") != Some("no"))
+            .filter(|r| r.prop("workstream").unwrap_or(DEFAULT_WORKSTREAM) == ws)
             .map(|r| (r.id, r.get("title").unwrap_or_default(), r.prop("program").unwrap_or("").into()))
             .collect();
         out.sort_by(|a, b| a.1.cmp(&b.1));
@@ -403,7 +426,7 @@ impl Shell {
     /// Puts the pinned lenses back on the canvas (after a reboot).
     pub fn restore(&mut self, store: &mut dyn Store) -> usize {
         let mut n = 0;
-        for (id, title, program) in Self::lenses(store) {
+        for (id, title, program) in self.lenses(store) {
             if let Some(v) = Self::lens_view(store, id, &title, &program) {
                 self.canvas.push(v);
                 n += 1;
@@ -427,6 +450,7 @@ impl Shell {
                     (String::from("title"), title.clone()),
                     (String::from("program"), v.program.clone()),
                     (String::from("pinned"), String::from("yes")),
+                    (String::from("workstream"), self.workstream.clone()),
                 ],
                 content: String::new(),
             }],
@@ -434,7 +458,9 @@ impl Shell {
         let out = self.apply(store, cs, "person", "by the person", time);
         if matches!(out, Outcome::Applied { .. }) {
             self.canvas.retain(|c| c.program != v.program || c.lens.is_some());
-            if let Some((id, t, p)) = Self::lenses(store).into_iter().find(|(_, t, p)| *t == title && *p == v.program) {
+            if let Some((id, t, p)) = self.lenses(store).into_iter().find(|(_, t, p)| *t == title && *p == v.program) {
+                // The refresh after applying may have put it back already: once, first.
+                self.canvas.retain(|c| c.lens != Some(id));
                 if let Some(lv) = Self::lens_view(store, id, &t, &p) {
                     self.canvas.insert(0, lv);
                 }
@@ -443,16 +469,16 @@ impl Shell {
         out
     }
 
-    fn find_lens(store: &mut dyn Store, name: &str) -> Option<(u64, String, String)> {
+    fn find_lens(&self, store: &mut dyn Store, name: &str) -> Option<(u64, String, String)> {
         let want = name.trim().to_lowercase();
-        let lenses = Self::lenses(store);
+        let lenses = self.lenses(store);
         lenses.iter().find(|(_, t, _)| t.to_lowercase() == want).or_else(|| lenses.iter().find(|(_, t, _)| t.to_lowercase().contains(&want))).cloned()
     }
 
     /// "Open Summer receipts": a lens, by name, with no model call. None if
     /// no lens has that name (the request then goes to Claude).
     pub fn open_lens(&mut self, store: &mut dyn Store, name: &str) -> Option<Outcome> {
-        let (id, title, program) = Self::find_lens(store, name)?;
+        let (id, title, program) = self.find_lens(store, name)?;
         let v = Self::lens_view(store, id, &title, &program)?;
         self.canvas.retain(|c| c.lens != Some(id));
         self.canvas.insert(0, v.clone());
@@ -462,7 +488,7 @@ impl Shell {
     /// "Unpin Summer receipts": the lens leaves the canvas (and stays in
     /// the Vault, unpinned, so it can come back; the change is undoable).
     pub fn unpin(&mut self, store: &mut dyn Store, name: &str, time: u64) -> Option<Outcome> {
-        let (id, title, _) = Self::find_lens(store, name)?;
+        let (id, title, _) = self.find_lens(store, name)?;
         let version = store.rows(Some(LENS_TYPE)).ok()?.into_iter().find(|r| r.id == id)?.version;
         let cs = Changeset {
             program: String::new(),
@@ -542,7 +568,7 @@ impl Shell {
             Local::Unpin(name) => return self.unpin(store, &name, time),
             Local::Do(p) => self.run(store, &p, agent, None, false, time),
             Local::Program(p) => self.run(store, &p, "reflex", None, false, time),
-            Local::Import | Local::History => return None,
+            Local::Import | Local::History | Local::NewWorkstream(_) | Local::Switch(_) => return None,
         })
     }
 
@@ -602,7 +628,7 @@ impl Shell {
     /// or unpinned the lens).
     pub fn refresh(&mut self, store: &mut dyn Store) {
         let old = core::mem::take(&mut self.canvas);
-        let lenses = Self::lenses(store);
+        let lenses = self.lenses(store);
         for v in old {
             if let Some(id) = v.lens {
                 if let Some((_, title, program)) = lenses.iter().find(|(l, _, _)| *l == id) {
@@ -619,6 +645,7 @@ impl Shell {
             let keep_title = if v.title.chars().next().is_some_and(|c| c.is_ascii_digit()) { None } else { Some(v.title.as_str()) };
             self.canvas.push(view::build(&p, &v.program, &selected, keep_title, &mut content));
         }
+        self.load_policy(store);
         // A lens pinned since (or by undoing an unpin) comes back.
         for (id, title, program) in lenses {
             if !self.canvas.iter().any(|v| v.lens == Some(id)) {
@@ -632,7 +659,14 @@ impl Shell {
 }
 
 /// Types the shell keeps for itself (the conversation); `*` skips them.
-pub const SYSTEM_TYPES: [&str; 3] = ["message", broker::JOURNAL_TYPE, LENS_TYPE];
+pub const SYSTEM_TYPES: [&str; 5] = ["message", broker::JOURNAL_TYPE, LENS_TYPE, WORKSTREAM_TYPE, PHRASE_TYPE];
+
+/// Workstreams: a goal with its own canvas, conversation, journal and policy.
+pub const WORKSTREAM_TYPE: &str = "workstream";
+/// The workstream everything belonged to before there were several.
+pub const DEFAULT_WORKSTREAM: &str = "Spark";
+/// Phrasings Reflex learned (phrase, program).
+pub const PHRASE_TYPE: &str = "phrase";
 
 /// Kept views: a lens is a program (query + layout) with a name, stored as
 /// an object. It renders with no model call, owns no data, and Claude can
@@ -669,6 +703,7 @@ pub fn result_line(out: &Outcome, rows: &[Row]) -> String {
         Outcome::Undone { reverted, conflicts, .. } => format!("undone n={reverted} conflicts={conflicts}"),
         Outcome::Denied(_) => String::from("denied"),
         Outcome::Unchanged(_) => String::from("unchanged"),
+        Outcome::Switched { name, created } => format!("workstream {name}{}", if *created { " (new)" } else { "" }),
         Outcome::Error(_) => String::from("error"),
     }
 }

@@ -574,3 +574,39 @@ with a number attached.
 - **The timeline is navigated by keyboard ("history"), not by clicking the
   strip.** There is no pointer yet, and the keyboard path made it testable in
   QEMU.
+
+### After M1.6: workstreams and Reflex — and M1 as a whole (Dec 2026)
+**What we learned**
+1. **A workstream is mostly a filter, not a container.**
+   - It has its own canvas and conversation, and its own slice of the shared
+     journal (by intent).
+   - Its lenses are tagged with it, and its policy sits on one object.
+   - No data moved anywhere, which is the "goals, not containers" claim from
+     the red-team, now built.
+2. **Authority has to be the person's, even against the person's own text.**
+   Typed words reach the broker through the conductor, so they are "reflex",
+   not "person". Widening a workstream's policy therefore takes the chord. It
+   felt like friction while building, and it's correct.
+3. **Learning needs a boundary.** Reflex can only learn a phrasing once the
+   turn is over (Claude may still be calling tools). The broker sees turn
+   boundaries, so learning moved there from the conductor. Templates are a
+   real but small win: they are exact apart from one-word slots.
+4. **Simulator parity paid off again.** Four more features crossed the process
+   boundary with 85/85 identical results. Every mismatch during development
+   was a real ordering difference, such as a turn boundary the simulator
+   hadn't mirrored.
+
+**M1 in one paragraph.**
+- **What M1 built:** a working broker-mediated shell. Views bound to queries,
+  lenses, changesets with the exact diff in the Seal, undo and redo by cause
+  that survive power cuts and reboots, workstreams with policies, and a Reflex
+  that learns. All of it runs identically on Linux and in QEMU.
+- **Where Atrium stands against folders:** 34 of 51 tasks right with the
+  shipped import against 33, at a fraction of the steps; 47 with ideal
+  enrichment.
+- **The two things that decide the bets, both unmeasured:** whether Claude
+  writes these programs as well as the oracle, and whether model enrichment
+  gets close to the ideal. Both need an API key. They come before anything in M2.
+
+**What I'd do differently starting today:** run the real model from the first
+week, even on a budget. Every number here is an upper bound on Claude's part.

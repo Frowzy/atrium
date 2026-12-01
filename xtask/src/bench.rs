@@ -19,7 +19,8 @@
 
 use crate::sim::{self, Import, SimVault};
 use shell::view::Body;
-use shell::{Outcome, Row, Shell, Store};
+use shell::desk::Desk;
+use shell::{Outcome, Row, Store};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -104,6 +105,9 @@ enum Action {
     Edit(String),
     /// "history", ← n times, Enter (undo or redo that entry), Esc.
     Scrub(usize),
+    /// The person types this into the Prompt (Reflex or, if it isn't
+    /// local, Claude answering it as the task with that `say:` would).
+    Say(String),
 }
 
 #[derive(Clone, Debug)]
@@ -131,6 +135,8 @@ struct Task {
     scores: Vec<Score>,
     base: Vec<String>,
     setup: Vec<String>,
+    /// (phrase, program): an earlier turn Claude answered, for Reflex to learn.
+    learn: Vec<(String, String)>,
     recover: bool,
 }
 
@@ -148,6 +154,8 @@ fn parse_actions(s: &str) -> Vec<Action> {
                 Action::Edit(t.into())
             } else if let Some(n) = a.strip_prefix("@scrub ") {
                 Action::Scrub(n.trim().parse().unwrap_or(1))
+            } else if let Some(t) = a.strip_prefix("@say ") {
+                Action::Say(t.trim().into())
             } else {
                 Action::Program(a.into())
             }
@@ -177,6 +185,10 @@ fn parse_tasks(text: &str) -> Result<Vec<Task>, String> {
             "truth" => t.truth = val.into(),
             "base" => t.base = val.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
             "setup" => t.setup.push(val.into()),
+            "learn" => {
+                let (p, prog) = val.split_once(" => ").ok_or(format!("line {}: learn: PHRASE => PROGRAM", n + 1))?;
+                t.learn.push((p.trim().into(), prog.trim().into()));
+            }
             "recover" => t.recover = val == "yes",
             "score" => {
                 let (kind, arg) = val.split_once(' ').unwrap_or((val, ""));
@@ -264,25 +276,78 @@ fn has_key(v: &mut SimVault, key: &str) -> bool {
     v.rows(None).unwrap().iter().any(|r| r.prop(key).is_some())
 }
 
-fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<String, Truth>, latency: f64) -> (Run, SimVault) {
+/// What Claude does for each request it may be given: every task's `say:`
+/// and every `learn:` phrase, with their schema variants.
+type Oracle = HashMap<String, Vec<(Option<String>, Vec<Action>)>>;
+
+fn oracle(tasks: &[Task]) -> Oracle {
+    let mut o: Oracle = HashMap::new();
+    for t in tasks {
+        o.entry(t.say.clone()).or_insert_with(|| t.variants.clone());
+        for (p, prog) in &t.learn {
+            o.entry(p.clone()).or_insert_with(|| vec![(None, vec![Action::Program(prog.clone())])]);
+        }
+    }
+    o
+}
+
+/// The variant for the Vault's current schema.
+fn pick(variants: &[(Option<String>, Vec<Action>)], v: &mut SimVault) -> Vec<Action> {
+    variants
+        .iter()
+        .rev()
+        .find(|(k, _)| k.as_ref().is_some_and(|k| has_key(v, k)))
+        .or_else(|| variants.iter().find(|(k, _)| k.is_none()))
+        .map(|(_, a)| a.clone())
+        .unwrap_or_default()
+}
+
+/// One of Claude's tool calls, as the broker runs it.
+fn tool(desk: &mut Desk, v: &mut SimVault, p: &str) -> Outcome {
+    let is_write = shell::query::parse_many(p).is_ok_and(|q| q[0].write.is_some());
+    let input = web::json::Value::obj(vec![("program", p.into())]);
+    let out = shell::tools::run(desk.active(), v, if is_write { "vault_change" } else { "vault_query" }, &input, 10);
+    desk.note_program(p, matches!(out, Outcome::Shown(_)));
+    out
+}
+
+/// What happens when the person types `text` and presses Enter, exactly as
+/// the conductor does it: a new turn, the broker's Reflex, else Claude.
+/// Returns the outcome and how many model calls it took.
+fn type_say(desk: &mut Desk, v: &mut SimVault, text: &str, oracle: &Oracle) -> (Option<Outcome>, usize) {
+    desk.begin_turn(v, text);
+    if let Some(out) = desk.local(v, text, "reflex", 10) {
+        return (Some(out), 0);
+    }
+    let Some(variants) = oracle.get(text) else { return (None, 0) };
+    let (mut last, mut calls) = (None, 0);
+    for a in pick(variants, v) {
+        if let Action::Program(p) = a {
+            calls += 1;
+            last = Some(tool(desk, v, &p));
+        }
+    }
+    (last, calls)
+}
+
+fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<String, Truth>, latency: f64, oracle: &Oracle) -> (Run, SimVault) {
     let mut v = vault::Vault::open(sim::Ram(disk.to_vec()), 3).unwrap();
-    let mut sh = Shell::new("Bench");
-    sh.record(&mut v, sim::IMPORT_CAUSE, "person", "import 500 files", 500, 0).unwrap();
+    let mut desk = Desk::open(&mut v).unwrap();
+    desk.active().record(&mut v, sim::IMPORT_CAUSE, "person", "import 500 files", 500, 0).unwrap();
     let mut run = Run { supported: true, ..Default::default() };
     for s in &task.setup {
-        match sh.run(&mut v, s, "person", None, false, 1) {
+        match desk.active().run(&mut v, s, "person", None, false, 1) {
             Outcome::Applied { .. } | Outcome::Shown(_) => {}
             other => run.note = format!("setup failed: {other:?}"),
         }
     }
-    let actions = task
-        .variants
-        .iter()
-        .rev()
-        .find(|(k, _)| k.as_ref().is_some_and(|k| has_key(&mut v, k)))
-        .or_else(|| task.variants.iter().find(|(k, _)| k.is_none()))
-        .map(|(_, a)| a.clone())
-        .unwrap_or_default();
+    // Earlier turns Claude answered, for Reflex to learn from.
+    for (phrase, program) in &task.learn {
+        desk.begin_turn(&mut v, phrase);
+        tool(&mut desk, &mut v, program);
+    }
+    let actions = pick(&task.variants, &mut v);
+    desk.begin_turn(&mut v, &task.say);
     let before = sim::snapshot(&mut v);
     // The person says it once; Reflex may answer it without the model.
     run.steps = 1;
@@ -297,11 +362,36 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
                 run.note = why.clone();
                 break;
             }
-            Action::Undo => sh.undo(&mut v, None, 10),
-            Action::Reflex => match shell::reflex::Reflex::default().lookup(&task.say).and_then(|l| sh.local(&mut v, l, "person", 10)) {
+            Action::Undo => desk.active().undo(&mut v, None, 10),
+            Action::Reflex => match desk.local(&mut v, &task.say, "reflex", 10) {
+                Some(Outcome::NeedsApproval { .. }) => {
+                    run.seal_prompts += 1;
+                    run.steps += 1;
+                    run.keys += 2;
+                    secs += M + 2.0 * K;
+                    desk.active().approve(&mut v, 11)
+                }
                 Some(out) => out,
                 None => Outcome::Error(String::from("not a Reflex request")),
             },
+            Action::Say(text) => {
+                run.steps += 1;
+                run.keys += text.chars().count() + 1;
+                secs += M + (text.chars().count() + 1) as f64 * K;
+                let (out, calls) = type_say(&mut desk, &mut v, text, oracle);
+                run.model_calls += calls;
+                match out {
+                    Some(Outcome::NeedsApproval { .. }) => {
+                        run.seal_prompts += 1;
+                        run.steps += 1;
+                        run.keys += 2;
+                        secs += M + 2.0 * K;
+                        desk.active().approve(&mut v, 11)
+                    }
+                    Some(out) => out,
+                    None => Outcome::Error(format!("nothing answers “{text}”")),
+                }
+            }
             Action::Scrub(n) => {
                 // "history" + Enter, ← n times, Enter, Esc: no model, no mouse.
                 if run.model_calls == 0 && actions.len() == 1 {
@@ -312,6 +402,8 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
                 run.steps += n + 3;
                 run.keys += 8 + n + 2;
                 secs += M + (8 + n + 2) as f64 * K + M;
+                desk.begin_turn(&mut v, "history");
+                let sh = desk.active();
                 sh.scrub_start();
                 sh.scrub_move(-(*n as i32));
                 let out = sh.scrub_act(&mut v, 10);
@@ -323,6 +415,7 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
                 run.steps += 2;
                 run.keys += text.chars().count() + 2;
                 secs += M + (text.chars().count() + 2) as f64 * K;
+                let sh = desk.active();
                 match sh.begin_edit(&mut v) {
                     Ok(_) => {
                         for c in text.chars() {
@@ -335,9 +428,7 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
             }
             Action::Program(p) => {
                 run.model_calls += 1;
-                let is_write = shell::query::parse_many(p).is_ok_and(|q| q[0].write.is_some());
-                let input = web::json::Value::obj(vec![("program", p.as_str().into())]);
-                let out = shell::tools::run(&mut sh, &mut v, if is_write { "vault_change" } else { "vault_query" }, &input, 10);
+                let out = tool(&mut desk, &mut v, p);
                 run.to_model += out.for_model().len();
                 if let Outcome::Shown(view) = &out {
                     let rows = v.rows(None).unwrap();
@@ -355,7 +446,7 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
                     run.steps += 1;
                     run.keys += 2;
                     secs += M + 2.0 * K;
-                    sh.approve(&mut v, 11)
+                    desk.active().approve(&mut v, 11)
                 } else {
                     out
                 }
@@ -437,7 +528,7 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
     run.recall = r;
     if task.recover {
         // Recoverability: one "undo" must restore exactly what was there.
-        let out = sh.undo(&mut v, None, 20);
+        let out = desk.active().undo(&mut v, None, 20);
         run.undo_exact = Some(matches!(out, Outcome::Undone { conflicts: 0, .. }) && sim::snapshot(&mut v) == before);
         run.undo_seconds = Some(M + 5.0 * K + M);
     }
@@ -766,6 +857,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let truth = load_truth(&media)?;
     let trows = truth_rows(&truth, &media);
     let tasks = parse_tasks(&fs::read_to_string(crate::root().join("bench/tasks.txt")).map_err(|e| e.to_string())?)?;
+    let oracle = oracle(&tasks);
 
     // Truth sets and the baseline are independent of how Atrium imported.
     let mut table: Vec<Row3> = Vec::new();
@@ -790,7 +882,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         for row in table.iter_mut() {
             let q = shell::query::parse(&row.task.truth).unwrap();
             let want: HashSet<String> = shell::query::select(&q.query, &trows).iter().map(|r| r.prop("path").unwrap().to_string()).collect();
-            let (run, _) = run_atrium(&row.task, &disk, &want, &truth, latency);
+            let (run, _) = run_atrium(&row.task, &disk, &want, &truth, latency, &oracle);
             row.atrium.push((*how, run));
         }
     }
@@ -843,6 +935,14 @@ fn render(table: &[Row3], imports: &[Import], notes: &[String], latency: f64) ->
             continue;
         }
         let _ = writeln!(s, "| Atrium, {} | {} |", how.name(), summarize(runs));
+    }
+    for how in imports {
+        let runs: Vec<&Run> = table.iter().filter_map(|r| r.atrium.iter().find(|(h, _)| h == how).map(|(_, x)| x)).filter(|x| x.supported).collect();
+        if let Some(_) = runs.first() {
+            let local = runs.iter().filter(|r| r.model_calls == 0).count();
+            let _ = writeln!(s, "\nAtrium, {}: {local} of {} supported tasks were answered on the machine with no model call (Reflex, lenses, the editor, the timeline).", how.name(), runs.len());
+            break;
+        }
     }
     // By category.
     let _ = writeln!(s, "\n### Done right, by category\n");
@@ -988,79 +1088,75 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
     // one Vault, exactly as the person would type them into Atrium.
     let imp = sim::import(&media, Import::V2, &truth)?;
     let mut v = imp.vault;
-    let mut sh = Shell::new("Spark");
-    sh.record(&mut v, sim::IMPORT_CAUSE, "person", "import 500 files", 500, 0).unwrap();
+    let mut desk = Desk::open(&mut v)?;
+    // The conductor sends a turn for "import" too; it only matters for learning.
+    desk.begin_turn(&mut v, "import");
+    desk.active().record(&mut v, sim::IMPORT_CAUSE, "person", "import 500 files", 500, 0).unwrap();
+    let oracle = oracle(&tasks);
     let mut inputs: Vec<(String, Input, String)> = Vec::new(); // (task, what is typed, expected line)
     let line = |out: &Outcome, v: &mut SimVault| shell::result_line(out, &v.rows(None).unwrap());
-    let reflex = shell::reflex::Reflex::default();
     for t in &tasks {
-        let actions = t
-            .variants
-            .iter()
-            .rev()
-            .find(|(k, _)| k.as_ref().is_some_and(|k| has_key(&mut v, k)))
-            .or_else(|| t.variants.iter().find(|(k, _)| k.is_none()))
-            .map(|(_, a)| a.clone())
-            .unwrap_or_default();
-        // Claude's programs, Reflex and the editor; Seal-timeline clicks are
-        // covered by the simulator only.
-        if actions.is_empty() || !actions.iter().all(|a| matches!(a, Action::Program(_) | Action::Reflex | Action::Edit(_) | Action::Scrub(_) | Action::Undo)) {
+        let actions = pick(&t.variants, &mut v);
+        // Claude's programs, Reflex, typed requests, the editor and the
+        // timeline; tasks Atrium can't do are left to the simulator report.
+        if actions.is_empty() || actions.iter().any(|a| matches!(a, Action::Unsupported(_))) {
             continue;
         }
+        // Each input and the line it must produce, computed right away.
+        let mut typed: Vec<(Input, String)> = Vec::new();
+        let say = |desk: &mut Desk, v: &mut SimVault, text: &str, typed: &mut Vec<(Input, String)>| {
+            let (out, _) = type_say(desk, v, text, &oracle);
+            let l = out.as_ref().map_or(String::from("text"), |o| line(o, v));
+            typed.push((Input::Say(String::from(text)), l));
+            if matches!(out, Some(Outcome::NeedsApproval { .. })) {
+                let out = desk.active().approve(v, 2);
+                typed.push((Input::Chord, line(&out, v)));
+            }
+        };
         // Setups: the person types them as programs ("/do …").
         for s in &t.setup {
-            let out = sh.local(&mut v, shell::reflex::Local::Do(s.clone()), "reflex", 1).unwrap();
-            inputs.push((t.id.clone(), Input::Say(format!("/do {s}")), line(&out, &mut v)));
+            say(&mut desk, &mut v, &format!("/do {s}"), &mut typed);
         }
-        let mut last = None;
+        // Earlier turns Claude answered: typed, answered by the mock.
+        for (phrase, _) in &t.learn {
+            say(&mut desk, &mut v, phrase, &mut typed);
+        }
         let mut said = false;
         for a in &actions {
             match a {
-                Action::Program(p) => {
-                    let is_write = shell::query::parse_many(p).is_ok_and(|q| q[0].write.is_some());
-                    let input = web::json::Value::obj(vec![("program", p.as_str().into())]);
-                    last = Some(shell::tools::run(&mut sh, &mut v, if is_write { "vault_change" } else { "vault_query" }, &input, 1));
+                // The task's request: whatever answers it (Reflex or Claude).
+                Action::Program(_) | Action::Reflex | Action::Undo if !said => {
+                    say(&mut desk, &mut v, &t.say, &mut typed);
+                    said = true;
                 }
-                Action::Reflex => last = reflex.lookup(&t.say).and_then(|l| sh.local(&mut v, l, "reflex", 1)),
-                Action::Undo => last = Some(sh.undo(&mut v, None, 1)),
-                Action::Scrub(n) => {
-                    if let Some(out) = last.take() {
-                        inputs.push((t.id.clone(), Input::Say(t.say.clone()), line(&out, &mut v)));
-                        said = true;
-                    }
-                    sh.scrub_start();
-                    sh.scrub_move(-(*n as i32));
-                    let out = sh.scrub_act(&mut v, 1);
-                    sh.scrub_end();
-                    inputs.push((t.id.clone(), Input::Scrub(*n), line(&out, &mut v)));
-                }
+                Action::Program(_) | Action::Reflex | Action::Undo => {}
+                Action::Say(text) => say(&mut desk, &mut v, text, &mut typed),
                 Action::Edit(text) => {
-                    if !said {
-                        inputs.push((t.id.clone(), Input::Say(t.say.clone()), line(last.as_ref().unwrap(), &mut v)));
-                        said = true;
-                    }
+                    let sh = desk.active();
                     sh.begin_edit(&mut v).map_err(|e| format!("{}: {e}", t.id))?;
                     for c in text.chars() {
                         sh.edit_key(shell::editor::Key::Char(c));
                     }
                     let out = sh.end_edit(&mut v, 1);
-                    inputs.push((t.id.clone(), Input::Edit(text.clone()), line(&out, &mut v)));
-                    last = None;
+                    typed.push((Input::Edit(text.clone()), line(&out, &mut v)));
                 }
-                _ => {}
-            }
-        }
-        let _ = said;
-        if let Some(out) = last {
-            inputs.push((t.id.clone(), Input::Say(t.say.clone()), line(&out, &mut v)));
-            if matches!(out, Outcome::NeedsApproval { .. }) {
-                let out = sh.approve(&mut v, 2);
-                inputs.push((t.id.clone(), Input::Chord, line(&out, &mut v)));
+                Action::Scrub(n) => {
+                    desk.begin_turn(&mut v, "history");
+                    let sh = desk.active();
+                    sh.scrub_start();
+                    sh.scrub_move(-(*n as i32));
+                    let out = sh.scrub_act(&mut v, 1);
+                    sh.scrub_end();
+                    typed.push((Input::Scrub(*n), line(&out, &mut v)));
+                }
+                Action::Unsupported(_) => {}
             }
         }
         if t.recover {
-            let out = sh.undo(&mut v, None, 3);
-            inputs.push((t.id.clone(), Input::Say("undo".into()), line(&out, &mut v)));
+            say(&mut desk, &mut v, "undo", &mut typed);
+        }
+        for (input, l) in typed {
+            inputs.push((t.id.clone(), input, l));
         }
     }
 

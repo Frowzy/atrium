@@ -1,4 +1,4 @@
-# Atrium (M0 "Spark" done; M1 "Atrium" in progress)
+# Atrium (M0 "Spark" and M1 "Atrium" built; real-model runs pending)
 
 A Claude-first operating system for x86-64, written from scratch (see `DESIGN.md` for
 the full design). M0 proves the thesis end to end: a machine running only Atrium's
@@ -95,12 +95,15 @@ DHCP, DNS, JSON/HTTP/SSE).
 | 3. Broker | Changes are atomic and journaled in the same commit; the warden server holds the Vault; taint; Ctrl+Alt+Enter consent chord that bypasses the conductor; journal and undo survive reboot; v2 import in mediad. QEMU harness **39/39 identical** to the simulator |
 | 4. Lenses | "Keep this" makes a lens (a saved, live view) that comes back after reboot with no model call; in-place note editor (Tab, type, Esc saves an undoable revision); `\| read` plus multi-statement changes for per-item work; habit streaks. QEMU harness **60/60 identical** |
 | 5. Seal | The Seal shows the exact per-object effect before you approve; "history" scrubs the timeline by keyboard (←/→, Enter undoes or redoes, Esc); redo survives reboot. QEMU harness **69/69 identical** |
+| 6. Workstreams + Reflex | Workstreams with their own canvas, conversation, undo and policy (policy changes need the chord); Reflex learns phrasings as templates and keeps them; every typed request tries Reflex before Claude. QEMU harness **85/85 identical** |
 
-Headline (bench/results.md, 45 tasks, oracle programs, KLM times):
-- Atrium takes ~1 step and ~16 s per task against ~26 steps and ~32 s.
-- With the shipped import it **ties the folders** (30 vs 30 of 45).
-- With ideal enrichment it gets 41.
-- Before M1.3 the shipped import got 25.
+Headline (bench/results.md, 51 tasks, oracle programs, KLM times):
+- Atrium takes ~1.4 steps and ~16 s per task against ~25 steps and ~32 s.
+- With the shipped import it gets **34 of 51 right against 33** for folders.
+- With ideal enrichment it gets 47.
+- Every change undoes exactly.
+- There were 2 Seal prompts in 51 tasks.
+- 8 tasks ran with no model call.
 - Claude's own accuracy is still unmeasured (no API key).
 
 The spikes in docs/spikes/ explain what that means.

@@ -70,6 +70,11 @@ pub fn mediate(cs: &Changeset, types: &[&str], d: &Delegation, tainted: bool, no
     if cs.ops.is_empty() {
         return Decision::Deny(String::from("the change matches no objects"));
     }
+    // What anyone may do is the person's decision: changing a workstream's
+    // policy (anything but its title or goal) always needs the chord.
+    if types.contains(&crate::WORKSTREAM_TYPE) && cs.keys().iter().any(|k| !matches!(*k, "title" | "goal")) {
+        return Decision::Ask(String::from("changes what Claude may do in a workstream"));
+    }
     if cs.deletes() > 0 && !d.delete {
         return Decision::Ask(format!("deletes {} object{}", cs.deletes(), if cs.deletes() == 1 { "" } else { "s" }));
     }

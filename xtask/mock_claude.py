@@ -22,6 +22,9 @@ def load_oracle(path):
             say = None
         elif line.startswith("say:"):
             say = line[4:].strip()
+        elif line.startswith("learn:") and " => " in line:
+            phrase, prog = line[6:].split(" => ", 1)
+            ORACLE.setdefault(phrase.strip(), []).append((None, [prog.strip()]))
         elif line.startswith("atrium") and say and ":" in line:
             head, body = line.split(":", 1)
             key = head[7:-1] if head.startswith("atrium[") else None

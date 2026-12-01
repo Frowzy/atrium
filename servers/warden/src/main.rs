@@ -25,7 +25,7 @@ use rt::{Bootstrap, Error, Handle, println};
 use shell::broker::Entry;
 use shell::change::Changeset;
 use shell::view::{Body, View};
-use shell::{Outcome, Row, Shell, Store};
+use shell::{Outcome, Row, Store};
 
 rt::entry!(main);
 
@@ -62,11 +62,16 @@ impl Store for RemoteStore<'_> {
     fn diff(&mut self, cause: &str) -> Result<Vec<shell::diff::Diff>, String> {
         Ok(self.0.diff(cause)?.iter().filter_map(|d| shell::wire::read_diff(d)).collect())
     }
+    fn keep(&mut self, ty: &str, props: &[(String, String)]) -> Result<(), String> {
+        let props: Vec<(&str, &str)> = props.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        self.0.put(None, ty, &props, &[], "broker", "bookkeeping").map(|_| ())
+    }
 }
 
 struct Warden {
     vault: VaultClient,
-    shell: Shell,
+    /// Every workstream's shell, the active one, and Reflex.
+    desk: shell::desk::Desk,
     /// Our channel to glass: the Seal and the canvas.
     glass: Handle,
     conductor: Handle,
@@ -78,13 +83,23 @@ fn main(mut boot: Bootstrap) {
     let glass = boot.take("seal").expect("no seal channel");
     let conductor = boot.take("shell").expect("no shell channel");
     let chord = boot.take("chord");
-    let mut w = Warden { vault, shell: Shell::new("Spark"), glass, conductor, cards: 0 };
-    match w.shell.load(&mut RemoteStore(&mut w.vault)) {
-        Ok(n) => println!("warden: journal has {n} effects; holding the Vault; consent chord {}", if chord.is_some() { "wired" } else { "absent" }),
-        Err(e) => println!("warden: cannot read the journal: {e}"),
-    }
-    let lenses = w.shell.restore(&mut RemoteStore(&mut w.vault));
-    println!("warden: {lenses} lens{} back on the canvas", if lenses == 1 { "" } else { "es" });
+    let mut vault = vault;
+    let desk = match shell::desk::Desk::open(&mut RemoteStore(&mut vault)) {
+        Ok(d) => d,
+        Err(e) => {
+            println!("warden: cannot open the desk: {e}");
+            return;
+        }
+    };
+    let mut w = Warden { vault, desk, glass, conductor, cards: 0 };
+    let sh = w.desk.current();
+    let lenses = sh.canvas.iter().filter(|v| v.lens.is_some()).count();
+    println!(
+        "warden: journal has {} effects; holding the Vault; consent chord {}",
+        sh.journal.entries.len(),
+        if chord.is_some() { "wired" } else { "absent" }
+    );
+    println!("warden: {lenses} lens{} back on the canvas; Reflex knows {} phrasings", if lenses == 1 { "" } else { "es" }, w.desk.reflex.len());
     w.draw();
 
     let mut handles = alloc::vec![conductor];
@@ -143,47 +158,66 @@ impl Warden {
                 // The conductor may run programs for Reflex, but it can't
                 // claim to be the person: their changes are never mediated.
                 let agent = if agent == "person" { String::from("reflex") } else { agent };
-                let out = self.shell.run(&mut RemoteStore(&mut self.vault), &r.string(msg::PROGRAM), &agent, r.str(msg::TITLE), false, now);
+                let out = self.desk.active().run(&mut RemoteStore(&mut self.vault), &r.string(msg::PROGRAM), &agent, r.str(msg::TITLE), false, now);
                 self.result(req, &out)
             }
             msg::TOOL => {
                 let input = web::json::parse(&r.string(msg::INPUT)).unwrap_or(web::json::Value::Null);
-                let out = shell::tools::run(&mut self.shell, &mut RemoteStore(&mut self.vault), &r.string(msg::NAME), &input, now);
+                let out = shell::tools::run(self.desk.active(), &mut RemoteStore(&mut self.vault), &r.string(msg::NAME), &input, now);
+                if let Some(p) = input.str("program") {
+                    self.desk.note_program(p, matches!(out, Outcome::Shown(_)));
+                }
                 self.result(req, &out)
             }
             msg::UNDO => {
-                let out = self.shell.undo(&mut RemoteStore(&mut self.vault), None, now);
+                let out = self.desk.active().undo(&mut RemoteStore(&mut self.vault), None, now);
                 self.result(req, &out)
             }
             msg::REJECT => {
-                let out = match self.shell.reject() {
+                let out = match self.desk.active().reject() {
                     Some(what) => Outcome::Denied(format!("you declined: {what}")),
                     None => Outcome::Error(String::from("nothing is waiting for approval")),
                 };
                 self.result(req, &out)
             }
             msg::TURN => {
-                self.shell.begin_turn();
+                // The previous turn is over: Reflex may learn its phrasing.
+                let said = r.string(msg::TEXT);
+                self.desk.begin_turn(&mut RemoteStore(&mut self.vault), &said);
                 ok
             }
             msg::RECORD => {
                 let count = r.u32(msg::COUNT).unwrap_or(0) as usize;
-                let _ = self.shell.record(&mut RemoteStore(&mut self.vault), &r.string(msg::CAUSE), "person", &r.string(msg::SUMMARY), count, now);
+                let _ = self.desk.active().record(&mut RemoteStore(&mut self.vault), &r.string(msg::CAUSE), "person", &r.string(msg::SUMMARY), count, now);
                 self.draw();
                 ok
             }
             msg::LOCAL => {
                 let text = r.string(msg::TEXT);
-                let local = shell::reflex::Reflex::default().lookup(&text).filter(|l| !matches!(l, shell::reflex::Local::Import));
+                let learned = matches!(self.desk.reflex.lookup(&text), Some(shell::reflex::Local::Program(_)));
                 // Text arrives through the conductor, so it acts as "reflex":
                 // mediated, and never able to approve.
-                match local.and_then(|l| self.shell.local(&mut RemoteStore(&mut self.vault), l, "reflex", now)) {
-                    Some(out) => self.result(req, &out),
+                match self.desk.local(&mut RemoteStore(&mut self.vault), &text, "reflex", now) {
+                    Some(out) => {
+                        if learned {
+                            println!("warden: answered locally from a learned phrasing");
+                        }
+                        let mut reply = self.result(req, &out);
+                        if learned {
+                            reply = Writer::new(msg::RESULT)
+                                .u32(msg::REQ, req)
+                                .str(msg::TEXT, &format!("(answered on this machine, from a phrase you used before) {}", out.for_model()))
+                                .str(msg::LINE, &Reader::new(&reply).map(|r| r.string(msg::LINE)).unwrap_or_default())
+                                .u8(msg::ERROR, out.is_error() as u8)
+                                .finish();
+                        }
+                        reply
+                    }
                     None => Writer::new(msg::FAILED).u32(msg::REQ, req).str(msg::TEXT, "not local").finish(),
                 }
             }
             msg::EDIT => {
-                let out = match self.shell.begin_edit(&mut RemoteStore(&mut self.vault)) {
+                let out = match self.desk.active().begin_edit(&mut RemoteStore(&mut self.vault)) {
                     Ok(title) => {
                         println!("warden: editing “{title}”");
                         Outcome::Unchanged(title)
@@ -208,17 +242,17 @@ impl Warden {
                     _ => None,
                 };
                 if let Some(k) = key {
-                    self.shell.edit_key(k);
+                    self.desk.active().edit_key(k);
                     self.draw();
                 }
                 ok
             }
             msg::STOP => {
-                let out = self.shell.end_edit(&mut RemoteStore(&mut self.vault), now);
+                let out = self.desk.active().end_edit(&mut RemoteStore(&mut self.vault), now);
                 self.result(req, &out)
             }
             msg::SCRUB => {
-                let out = if self.shell.scrub_start() {
+                let out = if self.desk.active().scrub_start() {
                     Outcome::Unchanged(self.scrub_text())
                 } else {
                     Outcome::Error(String::from("nothing has happened yet"))
@@ -227,13 +261,13 @@ impl Warden {
             }
             msg::SCRUB_KEY => {
                 let out = match r.u32(msg::CODE).map(|c| c as u16) {
-                    Some(input::KEY_ENTER) => self.shell.scrub_act(&mut RemoteStore(&mut self.vault), now),
+                    Some(input::KEY_ENTER) => self.desk.active().scrub_act(&mut RemoteStore(&mut self.vault), now),
                     Some(input::KEY_LEFT | input::KEY_UP) => {
-                        self.shell.scrub_move(-1);
+                        self.desk.active().scrub_move(-1);
                         Outcome::Unchanged(self.scrub_text())
                     }
                     Some(input::KEY_RIGHT | input::KEY_DOWN) => {
-                        self.shell.scrub_move(1);
+                        self.desk.active().scrub_move(1);
                         Outcome::Unchanged(self.scrub_text())
                     }
                     _ => Outcome::Unchanged(self.scrub_text()),
@@ -241,7 +275,7 @@ impl Warden {
                 self.result(req, &out)
             }
             msg::SCRUB_END => {
-                self.shell.scrub_end();
+                self.desk.active().scrub_end();
                 self.draw();
                 ok
             }
@@ -288,10 +322,10 @@ impl Warden {
 
     /// The consent chord: approve whatever is waiting in the Seal.
     fn on_chord(&mut self) {
-        if self.shell.pending().is_none() {
+        if self.desk.current().pending().is_none() {
             return;
         }
-        let out = self.shell.approve(&mut RemoteStore(&mut self.vault), rt::unix_time());
+        let out = self.desk.active().approve(&mut RemoteStore(&mut self.vault), rt::unix_time());
         println!("warden: approved in the Seal: {}", out.for_model());
         let rows = RemoteStore(&mut self.vault).rows(None).unwrap_or_default();
         let ev = Writer::new(msg::APPROVED)
@@ -310,11 +344,11 @@ impl Warden {
     /// The canvas (newest views, then the Vault card) and the Seal.
     /// One line about the selected timeline entry.
     fn scrub_text(&self) -> String {
-        match (self.shell.scrub, self.shell.scrub_selected()) {
+        match (self.desk.current().scrub, self.desk.current().scrub_selected()) {
             (Some(i), Some(e)) => format!(
                 "{} of {}: {} — {}",
                 i + 1,
-                self.shell.journal.entries.len(),
+                self.desk.current().journal.entries.len(),
                 e.summary,
                 if e.undone_by.is_some() { "undone (Enter redoes)" } else { "Enter undoes" }
             ),
@@ -325,13 +359,13 @@ impl Warden {
     fn draw(&mut self) {
         let mut n = 0u32;
         // The Seal's proposal: exactly what the pending change would do.
-        if let Some((summary, reason, diffs)) = self.shell.proposal(&mut RemoteStore(&mut self.vault)) {
+        if let Some((summary, reason, diffs)) = self.desk.active().proposal(&mut RemoteStore(&mut self.vault)) {
             let footer = format!("{reason} · Ctrl+Alt+Enter approves · say “reject” to decline");
             self.send(text_card(n, &format!("Proposed: {summary}"), diffs.iter().map(|d| d.line()), Some(footer), true));
             n += 1;
         }
         // Scrubbing: what the selected entry did, from the Vault's history.
-        if let Some(e) = self.shell.scrub_selected().cloned() {
+        if let Some(e) = self.desk.current().scrub_selected().cloned() {
             let diffs = RemoteStore(&mut self.vault).diff(&e.cause).unwrap_or_default();
             let mut lines = alloc::vec![
                 format!("by {} · {}", e.agent, e.decision),
@@ -344,7 +378,7 @@ impl Warden {
             self.send(text_card(n, &format!("History: {}", e.summary), lines.into_iter(), Some(String::from("←/→ move · Enter undo or redo · Esc done")), true));
             n += 1;
         }
-        let views: Vec<View> = self.shell.canvas.iter().take(3usize.saturating_sub(n as usize)).cloned().collect();
+        let views: Vec<View> = self.desk.current().canvas.iter().take(3usize.saturating_sub(n as usize)).cloned().collect();
         for v in &views {
             self.send(card(n, v));
             n += 1;
@@ -367,19 +401,26 @@ impl Warden {
         }
         self.cards = n + 1;
 
-        let d = &self.shell.delegation;
+        let d = self.desk.current().delegation.clone();
         let grants = format!("Claude may: read the Vault · change up to {} things{}", d.max_objects, if d.delete { "" } else { ", no deletes" });
-        let status = match self.shell.pending() {
+        let status = match self.desk.current().pending() {
             Some((what, why)) => format!("approve? {what} ({why}) — Ctrl+Alt+Enter"),
-            None if self.shell.tainted => String::from("read external content: changes need approval"),
+            None if self.desk.current().tainted => String::from("read external content: changes need approval"),
             None => String::from("0 tasks"),
         };
         self.send(Writer::new(ui::SET_SEAL).str(ui::TEXT, &grants).str(ui::STATUS, &status).finish());
+        let names = self.desk.workstreams(&mut RemoteStore(&mut self.vault));
+        let active = names.iter().position(|n| *n == self.desk.current().workstream).unwrap_or(0);
+        let mut w = Writer::new(ui::SET_WORKSTREAMS).u32(ui::INDEX, active as u32);
+        for n in &names {
+            w = w.str(ui::TEXT, n);
+        }
+        self.send(w.finish());
         let mut w = Writer::new(ui::SET_TIMELINE);
-        for e in &self.shell.journal.entries {
+        for e in &self.desk.current().journal.entries {
             w = w.str(ui::TEXT, &e.summary).u8(ui::FLAG, e.undone_by.is_some() as u8);
         }
-        if let Some(i) = self.shell.scrub {
+        if let Some(i) = self.desk.current().scrub {
             w = w.u32(ui::CURSOR, i as u32);
         }
         self.send(w.finish());

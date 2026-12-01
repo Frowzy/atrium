@@ -1,6 +1,6 @@
 # The Atrium benchmark
 
-45 realistic tasks over a messy 500-file "USB stick", run through Atrium and
+51 realistic tasks over a messy 500-file "USB stick", run through Atrium and
 through a modelled folder-and-apps desktop, both scored against ground truth.
 
 ```
@@ -34,7 +34,9 @@ cargo xtask sim [PROGRAM|undo]... # try programs by hand on the simulator (--png
 | Organise | 8 |
 | Lens (kept views) | 3 |
 | Track | 3 |
-| Recover | 3 |
+| Workstreams | 2 |
+| Reflex (learned phrasings) | 3 |
+| Recover | 4 |
 | Share | 2 |
 
 Each task records:

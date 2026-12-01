@@ -217,7 +217,9 @@ impl Conductor {
             })
             .unwrap_or_default();
         if history.is_empty() {
-            self.ui.add(Speaker::Claude, welcome);
+            if self.workstream == shell::DEFAULT_WORKSTREAM {
+                self.ui.add(Speaker::Claude, welcome);
+            }
             return;
         }
         // The canvas shows state; the conversation is a short control
@@ -334,7 +336,12 @@ impl Conductor {
     /// Requests answered on the machine, without Claude (Reflex).
     fn local_intent(&mut self, text: &str) -> bool {
         use shell::reflex::Local;
-        let Some(local) = self.reflex.lookup(text) else { return false };
+        // Built-ins that need this process (the medium, the keys); anything
+        // else may be the broker's (its built-ins and learned phrasings).
+        let local = match self.reflex.lookup(text) {
+            Some(l @ (Local::Import | Local::Approve | Local::History)) => l,
+            _ => Local::Program(String::new()),
+        };
         match local {
             Local::Import => match (self.media, &self.medium) {
                 (Some(ch), Some((label, files, _))) => {
@@ -365,20 +372,18 @@ impl Conductor {
                 println!("conductor: typed approval ignored (only the consent chord approves)");
                 self.ui.add(Speaker::System, "To approve, press Ctrl+Alt+Enter: typed words can't approve changes.");
             }
-            Local::Program(p) => {
-                let Some(w) = self.warden.as_mut() else { return false };
-                let reply = w.ask(wmsg::RUN, |b| b.str(wmsg::PROGRAM, &p).str(wmsg::AGENT, "reflex"));
-                self.ui.add(Speaker::System, reply.text.lines().next().unwrap_or(""));
-                self.last = Some(reply);
-                self.finish_turn();
-            }
-            // Undo, reject, keep this, open/unpin a lens, /do: the broker's
-            // Reflex. "open X" with no lens called X falls through to Claude.
+            // Undo, reject, keep this, open/unpin a lens, /do, workstreams and
+            // learned phrasings: the broker's Reflex. Anything it doesn't
+            // know (or "open X" with no lens called X) goes to Claude.
             _ => {
                 let Some(w) = self.warden.as_mut() else { return false };
                 let Ok(data) = w.call(wmsg::LOCAL, |b| b.str(wmsg::TEXT, text)) else { return false };
                 let r = Reader::new(&data).unwrap();
                 let reply = warden::Reply { text: r.string(wmsg::TEXT), line: r.string(wmsg::LINE), error: r.u8(wmsg::ERROR).unwrap_or(0) != 0 };
+                if let Some(ws) = reply.line.strip_prefix("workstream ") {
+                    let ws = String::from(ws.trim_end_matches(" (new)"));
+                    self.switch_conversation(&ws);
+                }
                 // The canvas shows the result; the conversation gets one line.
                 self.ui.add(Speaker::System, reply.text.lines().next().unwrap_or(""));
                 self.last = Some(reply);
@@ -456,17 +461,26 @@ impl Conductor {
     fn refresh_context(&mut self) {
         let Some(w) = self.warden.as_mut() else { return };
         let schema = w.ask(wmsg::SCHEMA, |b| b).text;
-        self.claude.set_context(shell::tools::system_prompt(&schema, &today()), Some(shell::tools::tool_defs()));
+        let prompt = format!("{}\nYou are working in the workstream “{}”.", shell::tools::system_prompt(&schema, &today()), self.workstream);
+        self.claude.set_context(prompt, Some(shell::tools::tool_defs()));
+    }
+
+    /// The broker switched workstreams: bring that workstream's conversation.
+    fn switch_conversation(&mut self, ws: &str) {
+        if ws == self.workstream {
+            return;
+        }
+        println!("conductor: now in workstream “{ws}”");
+        self.workstream = String::from(ws);
+        self.turn = 0;
+        self.claude.restore(Vec::new());
+        self.ui.clear();
+        self.restore_conversation();
+        self.refresh_context();
     }
 
     /// Ends a turn: Reflex learning and the benchmark marker.
     fn finish_turn(&mut self) {
-        let shown = self.last.as_ref().is_some_and(|r| r.line.starts_with("view "));
-        if let [only] = self.programs.as_slice() {
-            if shown {
-                self.reflex.learn(&self.said, only);
-            }
-        }
         let line = self.last.as_ref().map_or(String::from("text"), |r| r.line.clone());
         println!("bench: result {line}");
         self.programs.clear();
@@ -619,7 +633,9 @@ impl Conductor {
         self.programs.clear();
         self.last = None;
         if let Some(w) = self.warden.as_mut() {
-            let _ = w.call(wmsg::TURN, |b| b); // a new request from the person: taint resets
+            // A new request from the person: taint resets, and the broker's
+            // Reflex may learn from the turn that just ended.
+            let _ = w.call(wmsg::TURN, |b| b.str(wmsg::TEXT, &text));
         }
         if self.local_intent(&text) {
             return;

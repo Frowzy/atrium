@@ -122,6 +122,8 @@ pub mod ui {
     pub const CLEAR_MESSAGES: u8 = 0x18;
     /// TEXT: link and network status, shown in the top bar.
     pub const SET_STATUS: u8 = 0x19;
+    /// The workstreams: TEXT per name, INDEX = the active one.
+    pub const SET_WORKSTREAMS: u8 = 0x1A;
 
     pub const TEXT: u8 = 1;
     pub const CURSOR: u8 = 2;
@@ -236,7 +238,8 @@ pub mod warden {
     pub const UNDO: u8 = 0x82;
     /// The person declined the pending change → RESULT.
     pub const REJECT: u8 = 0x83;
-    /// A new request from the person begins (taint resets) → OK.
+    /// A new request from the person begins: TEXT (taint resets; Reflex may
+    /// learn from the turn that just ended) → OK.
     pub const TURN: u8 = 0x84;
     /// An effect made elsewhere: CAUSE, SUMMARY, COUNT → OK.
     pub const RECORD: u8 = 0x85;

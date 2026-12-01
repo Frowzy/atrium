@@ -268,6 +268,8 @@ fn a_kept_view_becomes_a_lens_that_survives_a_reboot() {
     assert!(matches!(out, Outcome::Applied { .. }), "{out:?}");
     assert_eq!(sh.canvas[0].lens.is_some(), true);
     assert_eq!(sh.canvas[0].title, "Summer receipts");
+    assert_eq!(sh.canvas.iter().filter(|c| c.lens.is_some()).count(), 1, "the lens is on the canvas once");
+    assert_eq!(sh.canvas.len(), 1, "and replaces the view it was kept from");
     // Lenses aren't the person's things: `*` doesn't list them.
     assert!(v.rows(None).unwrap().iter().all(|r| r.ty != LENS_TYPE));
     // Reboot: the lens is back on the canvas with no model call, and live.
@@ -443,4 +445,89 @@ fn scrubbing_undoes_and_redoes_any_entry_and_survives_a_reboot() {
 fn diffs_survive_the_wire() {
     let d = diff::Diff { id: 9, title: "Garden 4".into(), kind: diff::Kind::Changed, props: vec![("title".into(), "".into(), "Garden".into())], content: true };
     assert_eq!(wire::read_diff(&wire::diff(&d)).unwrap(), d);
+}
+
+#[test]
+fn workstreams_keep_their_own_canvas_journal_and_undo() {
+    let mut v = sample();
+    let mut desk = desk::Desk::open(&mut v).unwrap();
+    desk.active().run(&mut v, "append note where title = \"Garden 4\" \"Water daily.\"", "claude", None, false, 0);
+    desk.active().run(&mut v, "receipt | count", "claude", None, false, 0);
+    assert!(matches!(desk.local(&mut v, "new workstream Taxes", "reflex", 1), Some(Outcome::Switched { created: true, .. })));
+    assert_eq!(desk.current().workstream, "Taxes");
+    assert!(desk.current().canvas.is_empty(), "a fresh canvas");
+    desk.active().run(&mut v, "update receipt where merchant ~ taxi set category=transport", "claude", None, false, 2);
+    // Back in Spark, "undo" undoes Spark's last change, not the Taxes one.
+    assert!(matches!(desk.local(&mut v, "switch to spark", "reflex", 3), Some(Outcome::Switched { created: false, .. })));
+    assert_eq!(desk.current().canvas.len(), 1, "Spark's view is still there");
+    assert!(matches!(desk.local(&mut v, "undo", "reflex", 4), Some(Outcome::Undone { .. })));
+    let note = v.rows(Some("note")).unwrap()[0].id;
+    assert_eq!(v.content(note).unwrap(), b"Planted garlic.");
+    assert_eq!(v.rows(Some("receipt")).unwrap().iter().filter(|r| r.prop("category") == Some("transport")).count(), 2);
+    // An unknown name is an error; workstreams are listed; after a reboot
+    // each journal is still its own.
+    assert!(desk.local(&mut v, "switch to Nowhere", "reflex", 5).unwrap().is_error());
+    assert_eq!(desk.workstreams(&mut v), vec![String::from("Spark"), "Taxes".into()]);
+    let mut v = Vault::open(v.into_device(), 12).unwrap();
+    let mut desk = desk::Desk::open(&mut v).unwrap();
+    desk.local(&mut v, "switch to taxes", "reflex", 6);
+    assert_eq!(desk.current().journal.entries.iter().map(|e| e.summary.as_str()).collect::<Vec<_>>(), vec!["create a workstream (title=Taxes)", "set category=transport on 2 receipts"]);
+}
+
+#[test]
+fn a_workstreams_policy_is_the_persons_to_change() {
+    let mut v = sample();
+    let mut desk = desk::Desk::open(&mut v).unwrap();
+    desk.local(&mut v, "new workstream Receipts", "reflex", 0);
+    // Narrowing or widening what Claude may do needs the chord, even when
+    // typed by the person through the conductor.
+    let out = desk.local(&mut v, "/do update workstream where title = Receipts set types=receipt, may_delete=yes", "reflex", 1).unwrap();
+    assert!(matches!(out, Outcome::NeedsApproval { ref reason, .. } if reason.contains("may do")), "{out:?}");
+    assert!(matches!(desk.active().approve(&mut v, 2), Outcome::Applied { .. }));
+    assert_eq!(desk.current().delegation.types, vec![String::from("receipt")]);
+    assert!(desk.current().delegation.delete);
+    // Now Claude may delete receipts here without asking, and may not touch notes.
+    assert!(matches!(desk.active().run(&mut v, "delete receipt where merchant ~ taxi", "claude", None, false, 3), Outcome::Applied { .. }));
+    assert!(matches!(desk.active().run(&mut v, "update note set x=1", "claude", None, false, 4), Outcome::Denied(_)));
+    // Spark's policy is untouched.
+    desk.local(&mut v, "switch to Spark", "reflex", 5);
+    assert!(!desk.current().delegation.delete);
+}
+
+#[test]
+fn reflex_generalises_learned_phrasings_into_templates() {
+    let mut r = reflex::Reflex::default();
+    assert!(r.learn("my taxi receipts from this year", "receipt where merchant ~ taxi and when in 2026 sort date | table date merchant amount"));
+    assert_eq!(
+        r.lookup("my bakery receipts from this year"),
+        Some(reflex::Local::Program("receipt where merchant ~ bakery and when in 2026 sort date | table date merchant amount".into()))
+    );
+    // The exact phrasing still maps to its own program; a paraphrase doesn't match.
+    assert!(matches!(r.lookup("My taxi receipts from this year"), Some(reflex::Local::Program(p)) if p.contains("taxi")));
+    assert_eq!(r.lookup("receipts for taxis this year"), None);
+    // Slots also catch numbers.
+    r.learn("how much did I spend in July 2026?", "receipt where when in 2026-07 | total amount");
+    assert_eq!(r.lookup("how much did I spend in July 2025"), Some(reflex::Local::Program("receipt where when in 2025-07 | total amount".into())));
+    assert_eq!(r.lookup("how much did I spend in August 2026"), None, "the month word is not a slot");
+    // Built-in phrases are never overwritten, and writes are never learned.
+    assert!(!r.learn("undo", "receipt | count"));
+    assert!(!r.learn("tag them", "update receipt set x=1"));
+    assert_eq!(r.len(), 2);
+}
+
+#[test]
+fn the_desk_learns_from_finished_turns_and_remembers_after_a_reboot() {
+    let mut v = sample();
+    let mut desk = desk::Desk::open(&mut v).unwrap();
+    desk.begin_turn(&mut v, "my taxi receipts from 2026");
+    let out = desk.active().run(&mut v, "receipt where merchant ~ taxi and when in 2026 | table date amount", "claude", None, false, 0);
+    desk.note_program("receipt where merchant ~ taxi and when in 2026 | table date amount", matches!(out, Outcome::Shown(_)));
+    // Not learned until the turn is over (Claude might still run more).
+    assert!(desk.reflex.is_empty());
+    desk.begin_turn(&mut v, "next request");
+    assert_eq!(desk.reflex.len(), 1);
+    let mut v = Vault::open(v.into_device(), 13).unwrap();
+    let mut desk = desk::Desk::open(&mut v).unwrap();
+    let Some(Outcome::Shown(view)) = desk.local(&mut v, "my bakery receipts from 2026", "reflex", 1) else { panic!() };
+    assert_eq!(view.ids.len(), 1);
 }

@@ -211,6 +211,10 @@ fn apply(model: &mut Model, data: &[u8], trusted: bool) {
         }
         msg::CLEAR_MESSAGES => model.messages.clear(),
         msg::SET_STATUS => model.status = r.string(msg::TEXT),
+        msg::SET_WORKSTREAMS => {
+            model.workstreams = r.fields().filter(|(t, _)| *t == msg::TEXT).map(|(_, v)| String::from_utf8_lossy(v).into_owned()).collect();
+            model.active = r.u32(msg::INDEX).unwrap_or(0) as usize;
+        }
         _ => {}
     }
 }
