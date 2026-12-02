@@ -217,6 +217,8 @@ pub fn describe(d: &PciDevice) -> &'static str {
         (0x8086, 0x2922) => "ICH9 AHCI",
         (0x8086, 0x2930) => "ICH9 SMBus",
         (0x1234, 0x1111) => "VGA",
+        (0x8086, 0x10C9) => "Intel 82576 Ethernet",
+        (0x8086, 0x15F2 | 0x15F3) => "Intel I225 Ethernet",
         _ if (d.class, d.subclass) == (0x01, 0x08) => "NVMe",
         _ if (d.class, d.subclass, d.prog_if) == (0x0C, 0x03, 0x30) => "xHCI (USB)",
         _ => "device",

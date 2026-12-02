@@ -1,4 +1,5 @@
-//! netd: the virtio-net driver plus Atrium's TCP/IP stack, offering name
+//! netd: the network card driver (virtio-net in QEMU, or an Intel igb-family
+//! card: 82576, I210, I225/I226) plus Atrium's TCP/IP stack, offering name
 //! resolution and TCP sockets to one client (the conductor) over a channel.
 #![no_std]
 #![no_main]
@@ -20,7 +21,74 @@ const SLOT: usize = 2048;
 const RX_SLOTS: usize = 128;
 const TX_SLOTS: usize = 128;
 
+/// The card under the stack.
+enum Card {
+    Virtio(Nic),
+    Igb(igb::Igb, VecDeque<Vec<u8>>),
+}
+
+impl Card {
+    fn irq(&self) -> Handle {
+        match self {
+            Card::Virtio(n) => n.irq,
+            Card::Igb(i, _) => i.irq,
+        }
+    }
+    fn send(&mut self, frame: Vec<u8>) {
+        match self {
+            Card::Virtio(n) => n.send(frame),
+            Card::Igb(i, backlog) => {
+                if !backlog.is_empty() || !i.send(&frame) {
+                    backlog.push_back(frame);
+                }
+            }
+        }
+    }
+    fn kick(&mut self) {
+        if let Card::Virtio(n) = self {
+            n.tx.notify();
+        }
+    }
+    /// After an interrupt (or a timeout): every received frame to the
+    /// stack, then whatever was waiting to be sent.
+    fn service(&mut self, stack: &mut Stack) -> rt::Result<()> {
+        match self {
+            Card::Virtio(nic) => {
+                nic.device.isr();
+                let mut reposted = false;
+                while let Some((id, len)) = nic.rx.pop_used() {
+                    let slot = nic.rx_slot_of[id as usize];
+                    let len = (len as usize).min(SLOT);
+                    if len > HDR {
+                        let frame = nic.rx_mem.slice()[slot * SLOT + HDR..slot * SLOT + len].to_vec();
+                        stack.on_frame(&frame, now_ms());
+                    }
+                    nic.post_rx(slot);
+                    reposted = true;
+                }
+                if reposted {
+                    nic.rx.notify();
+                }
+                nic.flush_backlog();
+                nic.tx.notify();
+            }
+            Card::Igb(i, backlog) => {
+                i.ack();
+                i.receive(|f| stack.on_frame(f, now_ms()));
+                while let Some(f) = backlog.front() {
+                    if !i.send(f) {
+                        break;
+                    }
+                    backlog.pop_front();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Nic {
+    irq: Handle,
     device: Device,
     rx: Queue,
     tx: Queue,
@@ -93,6 +161,33 @@ fn main(mut boot: Bootstrap) {
 }
 
 fn run(dev: Handle, client: Handle) -> rt::Result<()> {
+    let (vendor, _, _, _) = rt::pci::info(dev)?;
+    let (mut card, mac) = if vendor == 0x8086 {
+        let nic = match igb::Igb::open(dev) {
+            Ok(n) => n,
+            Err(e) => {
+                println!("netd: Intel network card setup failed: {e:?}");
+                return Err(Error::NotSupported);
+            }
+        };
+        let up = nic.wait_link(5_000_000);
+        let m = nic.mac;
+        println!(
+            "netd: Intel {} up{}, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, link {}; starting DHCP",
+            nic.name,
+            if nic.emulated { "" } else { " (not yet checked against an emulator)" },
+            m[0], m[1], m[2], m[3], m[4], m[5],
+            if up { alloc::format!("{} Mb/s", nic.speed_mbps()) } else { alloc::string::String::from("down") }
+        );
+        (Card::Igb(nic, VecDeque::new()), m)
+    } else {
+        let (nic, mac) = open_virtio(dev)?;
+        (Card::Virtio(nic), mac)
+    };
+    serve(&mut card, mac, client)
+}
+
+fn open_virtio(dev: Handle) -> rt::Result<(Nic, [u8; 6])> {
     let device = Device::open(dev)?;
     let features = device.negotiate(F_MAC)?;
     let irq = rt::pci::irq(dev, 0)?;
@@ -107,6 +202,7 @@ fn run(dev: Handle, client: Handle) -> rt::Result<()> {
         mac = [0x02, 0x41, 0x54, 0x52, 0x49, 0x4D]; // locally administered
     }
     let mut nic = Nic {
+        irq,
         rx_slot_of: alloc::vec![0; rx.size as usize],
         tx_slot_of: alloc::vec![0; tx.size as usize],
         tx_free: (0..TX_SLOTS.min(tx.size as usize)).collect(),
@@ -126,18 +222,22 @@ fn run(dev: Handle, client: Handle) -> rt::Result<()> {
         "netd: virtio-net up, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}; starting DHCP",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
     );
+    Ok((nic, mac))
+}
 
+fn serve(card: &mut Card, mac: [u8; 6], client: Handle) -> rt::Result<()> {
+    let irq = card.irq();
     let mut stack = Stack::new(mac, rt::random_u64());
     stack.start_dhcp(now_ms());
     loop {
         // Transmit, then report events.
         let mut sent = false;
         while let Some(f) = stack.take_frame() {
-            nic.send(f);
+            card.send(f);
             sent = true;
         }
         if sent {
-            nic.tx.notify();
+            card.kick();
         }
         while let Some(e) = stack.take_event() {
             report(client, e);
@@ -146,22 +246,7 @@ fn run(dev: Handle, client: Handle) -> rt::Result<()> {
         match rt::wait(&[irq, client], timeout) {
             Ok(0) => {
                 rt::irq_ack(irq)?;
-                nic.device.isr();
-                let mut reposted = false;
-                while let Some((id, len)) = nic.rx.pop_used() {
-                    let slot = nic.rx_slot_of[id as usize];
-                    let len = (len as usize).min(SLOT);
-                    if len > HDR {
-                        let frame = nic.rx_mem.slice()[slot * SLOT + HDR..slot * SLOT + len].to_vec();
-                        stack.on_frame(&frame, now_ms());
-                    }
-                    nic.post_rx(slot);
-                    reposted = true;
-                }
-                if reposted {
-                    nic.rx.notify();
-                }
-                nic.flush_backlog();
+                card.service(&mut stack)?;
             }
             Ok(_) => loop {
                 match rt::try_recv(client) {
@@ -170,7 +255,13 @@ fn run(dev: Handle, client: Handle) -> rt::Result<()> {
                     Err(e) => return Err(e),
                 }
             },
-            Err(Error::TimedOut) => {}
+            // A timer ran out: also look at the Intel card, in case an
+            // interrupt was missed (cheap: one descriptor read).
+            Err(Error::TimedOut) => {
+                if matches!(card, Card::Igb(..)) {
+                    card.service(&mut stack)?;
+                }
+            }
             Err(e) => return Err(e),
         }
         stack.poll(now_ms());

@@ -693,3 +693,18 @@ week, even on a budget. Every number here is an upper bound on Claude's part.
    drive was removed, and an export with no stick fails plainly. Testing it
    needed QEMU block nodes that outlive an unplugged device. Without
    re-plugging, the harness would never have exercised that path.
+
+### After M2.5: a real network card (Dec 2026)
+**What we learned**
+1. **The one bug was the kind a spec states but a simulator might skip.**
+   After a reset, the copper PHY needs autonegotiation restarted. QEMU's
+   82576 model insists on it, as hardware does, which made it a good
+   oracle. Before this checkpoint, the risk with emulators had been
+   leniency.
+2. **A narrow interface under the stack paid off again, as with the Vault's
+   four disk functions.** TCP/IP didn't change for a new card; netd gained
+   one enum.
+3. **Atrium no longer needs virtio on its main path.** The benchmark ran on
+   the device classes the reference mini-PC has: NVMe, xHCI, an Intel
+   Ethernet card. What's left between this and the real machine is
+   physical: firmware quirks, PHY timing, and the I225's own PHY access.

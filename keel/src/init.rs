@@ -164,13 +164,18 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
         }
     }
 
-    // netd: the first virtio network card.
-    match devices.iter().find(|d| d.vendor == 0x1AF4 && d.device == 0x1041).and_then(device_handle) {
+    // netd: the first virtio network card, else an Intel Ethernet card
+    // (netd drives the igb family: 82576, I210, I225/I226).
+    let nic = devices
+        .iter()
+        .find(|d| d.vendor == 0x1AF4 && d.device == 0x1041)
+        .or_else(|| devices.iter().find(|d| d.vendor == 0x8086 && d.class == 0x02 && d.subclass == 0x00));
+    match nic.and_then(device_handle) {
         Some(dev) => {
             start_one(&bundle, "netd", vec![("device", dev), ("sockets", sockets_netd)], vec![]);
             conductor_handles.push(("net", sockets_conductor));
         }
-        None => kprintln!("no virtio network card found; offline"),
+        None => kprintln!("no network card found; offline"),
     }
 
     // conductor: talks to glass, receives input, uses the network. Dev builds

@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 rt = { path = "../../lib/rt" }
+igb = { path = "../../lib/igb" }
 virtio = { path = "../../lib/virtio" }
 net = { path = "../../lib/net" }
 

@@ -24,6 +24,7 @@
 //!   --fresh-vault     start with an empty Vault disk (it persists across runs otherwise)
 //!   --nvme            the Vault disk is an NVMe controller (else virtio-blk)
 //!   --usb             keyboard and stick on an xHCI controller (USB) instead of virtio
+//!   --nic MODEL       the network card: virtio (default) or igb (Intel 82576)
 //!   --stick-later     with --usb --media: the stick isn't plugged in at boot
 //!   --plug-stick, --unplug-stick, --qmp JSON
 //!                     steps: hot-plug the USB stick, or send any QMP command
@@ -225,6 +226,8 @@ struct RunOptions {
     usb: bool,
     /// With --usb --media: define the stick but don't plug it in at boot.
     stick_later: bool,
+    /// The network card model: virtio-net-pci (default) or igb.
+    nic: String,
 }
 
 const PLUG_STICK: &str = r#"{"execute":"device_add","arguments":{"driver":"usb-storage","bus":"xhci.0","drive":"media","id":"stick","serial":"atrium-usb"}}"#;
@@ -246,6 +249,7 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
         nvme: false,
         usb: false,
         stick_later: false,
+        nic: "virtio".into(),
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -261,6 +265,7 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
             "--plug-stick" => o.steps.push(Step::Qmp(PLUG_STICK.into())),
             "--unplug-stick" => o.steps.push(Step::Qmp(UNPLUG_STICK.into())),
             "--usb" => o.usb = true,
+            "--nic" => o.nic = val()?,
             "--stick-later" => o.stick_later = true,
             "--mock" => o.mock = true,
             "--fresh-vault" => o.fresh_vault = true,
@@ -470,7 +475,11 @@ fn run_qemu(o: &RunOptions) -> Result<(), String> {
     cmd.args(["-qmp", &format!("unix:{},server=on,wait=off", qmp.display())]);
     cmd.args(["-vga", "std", "-display", "none", "-no-reboot"]);
     if o.net {
-        cmd.args(["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on"]);
+        cmd.args(["-netdev", "user,id=n0"]);
+        match o.nic.as_str() {
+            "virtio" => cmd.args(["-device", "virtio-net-pci,netdev=n0,disable-legacy=on"]),
+            model => cmd.args(["-device", &format!("{model},netdev=n0")]),
+        };
     } else {
         cmd.args(["-nic", "none"]);
     }

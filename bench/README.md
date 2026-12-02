@@ -8,6 +8,7 @@ cargo xtask bench                 # host simulator, three import strategies → 
 cargo xtask bench --qemu          # the same tasks typed into Atrium in QEMU → bench/qemu.md
 cargo xtask bench --qemu --nvme   # the same, with the Vault on QEMU's NVMe controller
 cargo xtask bench --qemu --usb    # the same, typed on a USB keyboard, with a USB stick (xHCI)
+cargo xtask bench --qemu --nic igb   # the same, over an Intel 82576 network card
 cargo xtask sim [PROGRAM|undo]... # try programs by hand on the simulator (--png, --import)
 ```
 

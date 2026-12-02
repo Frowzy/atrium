@@ -1,0 +1,9 @@
+[package]
+name = "igb"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# The driver runs on Atrium; the descriptor logic is tested on the host.
+[target.'cfg(target_os = "none")'.dependencies]
+rt = { path = "../rt" }
