@@ -33,6 +33,9 @@
 //!   --tpm, --fresh-tpm    a TPM 2.0 (swtpm), state kept in target/run/tpm (or started afresh)
 //!   --show-recovery   dev only: print a new Vault's recovery key in the log (for tests)
 //!   --usb             keyboard and stick on an xHCI controller (USB) instead of virtio
+//!   --keyboard ps2    type on the machine's PS/2 keyboard (q35's i8042), the only keyboard
+//!   --hub             with --usb: the keyboard behind a hub (port 1.1) and the stick
+//!                     behind a second hub on that one (port 1.3.1)
 //!   --nic MODEL       the network card: virtio (default) or igb (Intel 82576)
 //!   --lid open|closed add a test lid device to the ACPI tables (xtask/acpi/lid.asl, via iasl)
 //!   --stick-later     with --usb --media: the stick isn't plugged in at boot
@@ -246,6 +249,10 @@ struct RunOptions {
     nvme: bool,
     /// Keyboard and stick on an xHCI controller (USB) instead of virtio.
     usb: bool,
+    /// Type on q35's built-in PS/2 keyboard: no virtio or USB keyboard is added.
+    ps2: bool,
+    /// With --usb: put the keyboard and stick behind hubs (two tiers).
+    hub: bool,
     /// With --usb --media: define the stick but don't plug it in at boot.
     stick_later: bool,
     /// The network card model: virtio-net-pci (default) or igb.
@@ -264,6 +271,7 @@ struct RunOptions {
 }
 
 const PLUG_STICK: &str = r#"{"execute":"device_add","arguments":{"driver":"usb-storage","bus":"xhci.0","drive":"media","id":"stick","serial":"atrium-usb"}}"#;
+const PLUG_STICK_HUB: &str = r#"{"execute":"device_add","arguments":{"driver":"usb-storage","bus":"xhci.0","port":"1.3.1","drive":"media","id":"stick","serial":"atrium-usb"}}"#;
 const UNPLUG_STICK: &str = r#"{"execute":"device_del","arguments":{"id":"stick"}}"#;
 
 fn parse_run(args: &[String]) -> Result<RunOptions, String> {
@@ -281,6 +289,8 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
         media: false,
         nvme: false,
         usb: false,
+        ps2: false,
+        hub: false,
         stick_later: false,
         nic: "virtio".into(),
         lid: None,
@@ -301,9 +311,16 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
             "--cut" => o.steps.push(Step::Cut(val()?.parse().map_err(|_| "--cut needs milliseconds")?)),
             "--qmp" => o.steps.push(Step::Qmp(val()?)),
             "--expect-exit" => o.steps.push(Step::Exit),
-            "--plug-stick" => o.steps.push(Step::Qmp(PLUG_STICK.into())),
+            "--plug-stick" => o.steps.push(Step::Qmp(if args.iter().any(|a| a == "--hub") { PLUG_STICK_HUB.into() } else { PLUG_STICK.into() })),
             "--unplug-stick" => o.steps.push(Step::Qmp(UNPLUG_STICK.into())),
             "--usb" => o.usb = true,
+            "--hub" => o.hub = true,
+            "--keyboard" => match val()?.as_str() {
+                "ps2" => o.ps2 = true,
+                "usb" => o.usb = true,
+                "virtio" => {}
+                k => return Err(format!("--keyboard: no {k} (ps2, usb or virtio)")),
+            },
             "--system" => o.system = true,
             "--update-on-stick" => o.update = Some(val()?),
             "--tpm" => o.tpm = true,
@@ -530,10 +547,19 @@ fn run_qemu(o: &RunOptions) -> Result<(), String> {
     } else {
         cmd.args(["-nic", "none"]);
     }
+    // The machine's i8042 and PS/2 keyboard are always there (q35); QMP
+    // keys go to the keyboard added last, so to type on PS/2 add none.
     if o.usb {
-        // An xHCI controller with a USB keyboard (QMP keys go to it, as the only keyboard).
-        cmd.args(["-device", "qemu-xhci,id=xhci,addr=0x7", "-device", "usb-kbd,bus=xhci.0"]);
-    } else {
+        cmd.args(["-device", "qemu-xhci,id=xhci,addr=0x7"]);
+        if o.hub {
+            // Two tiers: a hub on root port 1, another on its port 3.
+            cmd.args(["-device", "usb-hub,bus=xhci.0,port=1,id=hub1", "-device", "usb-hub,bus=xhci.0,port=1.3,id=hub2"]);
+        }
+        if !o.ps2 {
+            let at = if o.hub { ",port=1.1" } else { "" };
+            cmd.args(["-device", &format!("usb-kbd,bus=xhci.0{at}")]);
+        }
+    } else if !o.ps2 {
         cmd.args(["-device", "virtio-keyboard-pci,disable-legacy=on"]);
     }
     // The Vault disk persists across runs (64 MiB raw image). With --system,
@@ -581,7 +607,8 @@ fn run_qemu(o: &RunOptions) -> Result<(), String> {
             cmd.args(["-blockdev", &format!("driver=raw,node-name=media,file.driver=file,file.filename={}", img.display())]);
         }
         if o.usb && !o.stick_later {
-            cmd.args(["-device", "usb-storage,bus=xhci.0,drive=media,id=stick,serial=atrium-usb"]);
+            let at = if o.hub { ",port=1.3.1" } else { "" };
+            cmd.args(["-device", &format!("usb-storage,bus=xhci.0,drive=media,id=stick,serial=atrium-usb{at}")]);
         }
     }
     if let Some(state) = &o.lid {

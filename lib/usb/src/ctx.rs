@@ -2,6 +2,14 @@
 //! or 64 when the controller sets HCCPARAMS1.CSZ.
 
 use crate::desc::{Endpoint, Transfer};
+use crate::hub::Location;
+
+/// What a hub's slot context says about it (xHCI 1.2 §6.2.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HubInfo {
+    pub ports: u8,
+    pub think_time: u8,
+}
 
 // Port speed IDs (default Protocol Speed ID mapping, §7.2.1).
 pub const FULL_SPEED: u8 = 1;
@@ -95,10 +103,18 @@ impl Input<'_> {
     /// The slot context: speed, root hub port (1-based), and the highest
     /// endpoint DCI in use.
     pub fn slot(&mut self, speed: u8, root_port: u8, entries: u8) {
+        self.slot_at(speed, &Location::root(root_port), entries, None);
+    }
+    /// The slot context for a device anywhere in the tree: its route string
+    /// and translator, and if it is a hub, its ports and TT think time.
+    pub fn slot_at(&mut self, speed: u8, at: &Location, entries: u8, hub: Option<HubInfo>) {
         let off = self.size;
-        self.put(off, 0, (speed as u32) << 20 | (entries as u32) << 27);
-        self.put(off, 1, (root_port as u32) << 16);
-        self.put(off, 2, 0);
+        let is_hub = hub.is_some() as u32;
+        let h = hub.unwrap_or_default();
+        self.put(off, 0, (at.route & 0xFFFFF) | (speed as u32) << 20 | is_hub << 26 | (entries as u32) << 27);
+        self.put(off, 1, (at.root_port as u32) << 16 | (h.ports as u32) << 24);
+        let (tt_slot, tt_port) = at.tt.unwrap_or((0, 0));
+        self.put(off, 2, tt_slot as u32 | (tt_port as u32) << 8 | ((h.think_time & 3) as u32) << 16);
         self.put(off, 3, 0);
     }
     /// Updates only the Context Entries field of the slot context.

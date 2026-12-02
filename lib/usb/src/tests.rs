@@ -271,3 +271,73 @@ fn event_rings_stop_at_the_cycle_boundary_and_wrap() {
     mem[..].write_trb(0, Trb { param: 3, status: 0, control: 33 << 10 });
     assert_eq!(e.pop(&mem[..]).unwrap().param, 3);
 }
+
+#[test]
+fn hub_descriptors_and_requests() {
+    use crate::hub::{self, PORT_RESET};
+    // 4 ports; per-port power and over-current; TT think time 16 bit times;
+    // 100 ms to power good; no removable bitmap trimming.
+    let d = [9, 0x29, 4, 0x29, 0x00, 50, 100, 0x00, 0xFF];
+    assert_eq!(hub::descriptor(&d), Some(hub::HubDescriptor { ports: 4, think_time: 1, power_on_ms: 100 }));
+    assert!(hub::descriptor(&[9, 0x2A, 4, 0, 0, 50, 0, 0, 0]).is_none(), "the SuperSpeed hub descriptor is another format");
+    assert_eq!(Setup::hub_get_descriptor(71).bytes(), [0xA0, 6, 0, 0x29, 0, 0, 71, 0]);
+    assert_eq!(Setup::hub_port_status(3).bytes(), [0xA3, 0, 0, 0, 3, 0, 4, 0]);
+    assert_eq!(Setup::hub_set_port_feature(2, PORT_RESET).bytes(), [0x23, 3, 4, 0, 2, 0, 0, 0]);
+    assert_eq!(Setup::hub_clear_port_feature(2, hub::C_PORT_RESET).bytes(), [0x23, 1, 20, 0, 2, 0, 0, 0]);
+}
+
+#[test]
+fn hub_port_status_and_change_bitmaps() {
+    use crate::hub::{self, PortStatus};
+    // Connected, enabled, powered, high-speed; connection and reset changed.
+    let s = PortStatus::parse(&[0x03, 0x05, 0x11, 0x00]).unwrap();
+    assert!(s.connected() && s.enabled() && !s.resetting() && s.reset_done());
+    assert_eq!(s.speed(), ctx::HIGH_SPEED);
+    assert_eq!(s.changes_to_clear().collect::<Vec<_>>(), vec![hub::C_PORT_CONNECTION, hub::C_PORT_RESET]);
+    assert_eq!(PortStatus::parse(&[0x01, 0x03, 0, 0]).unwrap().speed(), ctx::LOW_SPEED);
+    assert_eq!(PortStatus::parse(&[0x01, 0x01, 0, 0]).unwrap().speed(), ctx::FULL_SPEED);
+    // Bit 0 is the hub; ports 1, 7 and 8 changed.
+    assert_eq!(hub::changed_ports(&[0b1000_0011, 0b0000_0001], 8).collect::<Vec<_>>(), vec![1, 7, 8]);
+    assert_eq!(hub::changed_ports(&[0b0000_0001], 4).count(), 0);
+}
+
+#[test]
+fn route_strings_and_translators() {
+    use crate::hub::Location;
+    use alloc::string::ToString;
+    let root = Location::root(3);
+    // A high-speed hub on root port 3 (slot 5); a full-speed keyboard on its port 2.
+    let hub = root.child(0, ctx::HIGH_SPEED, 1, ctx::HIGH_SPEED).unwrap();
+    assert_eq!((hub.route, hub.tier, hub.tt), (1, 1, None));
+    let kbd = hub.child(5, ctx::HIGH_SPEED, 2, ctx::FULL_SPEED).unwrap();
+    assert_eq!((kbd.route, kbd.tier, kbd.tt), (0x21, 2, Some((5, 2))));
+    assert_eq!(kbd.to_string(), "3.1.2");
+    // A full-speed hub behind it keeps the high-speed hub's translator.
+    let fs_hub = hub.child(5, ctx::HIGH_SPEED, 4, ctx::FULL_SPEED).unwrap();
+    let mouse = fs_hub.child(9, ctx::FULL_SPEED, 1, ctx::LOW_SPEED).unwrap();
+    assert_eq!((mouse.route, mouse.tt), (0x141, Some((5, 4))));
+    // A full-speed hub straight on a root port: the controller translates.
+    let direct = Location::root(1).child(2, ctx::FULL_SPEED, 1, ctx::FULL_SPEED).unwrap();
+    assert_eq!((direct.route, direct.tt), (1, None));
+    // Five tiers at most; ports 1-15.
+    let mut deep = Location::root(1);
+    for _ in 0..5 {
+        deep = deep.child(1, ctx::HIGH_SPEED, 15, ctx::HIGH_SPEED).unwrap();
+    }
+    assert_eq!(deep.route, 0xFFFFF);
+    assert!(deep.child(1, ctx::HIGH_SPEED, 1, ctx::HIGH_SPEED).is_none());
+    assert!(root.child(1, ctx::HIGH_SPEED, 16, ctx::HIGH_SPEED).is_none());
+}
+
+#[test]
+fn hub_slot_contexts() {
+    use crate::hub::Location;
+    let mut buf = vec![0u8; Input::bytes(32)];
+    let mut i = Input { buf: &mut buf, size: 32 };
+    let at = Location { root_port: 2, route: 0x31, tier: 2, tt: Some((4, 3)) };
+    i.slot_at(ctx::FULL_SPEED, &at, 3, Some(ctx::HubInfo { ports: 7, think_time: 2 }));
+    let dw = |n: usize| u32::from_le_bytes(buf[32 + n * 4..36 + n * 4].try_into().unwrap());
+    assert_eq!(dw(0), 0x31 | 1 << 20 | 1 << 26 | 3 << 27);
+    assert_eq!(dw(1), 2 << 16 | 7 << 24);
+    assert_eq!(dw(2), 4 | 3 << 8 | 2 << 16);
+}

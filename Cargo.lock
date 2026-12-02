@@ -80,6 +80,7 @@ dependencies = [
 name = "inputd"
 version = "0.1.0"
 dependencies = [
+ "ps2",
  "rt",
  "virtio",
 ]
@@ -138,6 +139,10 @@ dependencies = [
 
 [[package]]
 name = "proto"
+version = "0.1.0"
+
+[[package]]
+name = "ps2"
 version = "0.1.0"
 
 [[package]]

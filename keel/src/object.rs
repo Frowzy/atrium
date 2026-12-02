@@ -42,6 +42,9 @@ pub enum Object {
     Memory(Arc<MemoryObject>),
     Interrupt(Arc<Interrupt>),
     Device(Arc<crate::pci::PciDevice>),
+    /// A range of I/O ports (the PS/2 controller's, say): IO_IN and IO_OUT
+    /// may touch only these.
+    IoPorts { base: u16, len: u16 },
 }
 
 #[derive(Clone)]

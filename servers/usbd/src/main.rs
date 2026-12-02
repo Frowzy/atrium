@@ -2,7 +2,8 @@
 //! Controller Interface 1.2 specification, with the two USB functions Atrium
 //! needs first: boot-protocol keyboards (keys go to inputd, which keeps the
 //! consent chord and secure mode) and Bulk-Only mass storage (blocks go to
-//! mediad, which parses the FAT volume in its own process).
+//! mediad, which parses the FAT volume in its own process); and hubs, so
+//! both work behind a dock or a laptop's internal hub (USB 2.0 chapter 11).
 //!
 //! One interrupter, MSI-X; commands and transfers are issued one at a time
 //! and their completions picked out of the event ring, with any other events
@@ -21,6 +22,7 @@ use rt::{Bootstrap, DmaBuffer, Handle, println};
 use usb::bot::{self, Command, Status};
 use usb::desc::{self, Transfer};
 use usb::hid::Keyboard;
+use usb::hub::{self, Location, PortStatus};
 use usb::setup::{self, Setup};
 use usb::trb::Event;
 use xhci::{Error, Xhci};
@@ -30,7 +32,10 @@ rt::entry!(main);
 /// A configured device and what it is.
 struct Device {
     slot: u8,
-    port: u8,
+    at: Location,
+    speed: u8,
+    /// The hub (slot) and port it hangs off; None on a root port.
+    parent: Option<(u8, u8)>,
     name: String,
     kind: Kind,
 }
@@ -39,7 +44,16 @@ enum Kind {
     /// `trusted`: there at startup, so its consent chord counts.
     Keyboard { dci: u8, packet: u16, state: Keyboard, buf: DmaBuffer, trusted: bool },
     Storage(Storage),
+    Hub(Hub),
     Other,
+}
+
+/// A hub: its status-change endpoint (a bitmap of ports that changed).
+struct Hub {
+    dci: u8,
+    packet: u16,
+    ports: u8,
+    buf: DmaBuffer,
 }
 
 struct Storage {
@@ -73,7 +87,7 @@ fn main(mut boot: Bootstrap) {
     let mut usbd = Usbd { hc, devices: Vec::new(), keys, media, started: rt::now_us() };
     for port in 1..=usbd.hc.ports {
         if usbd.hc.connected(port) {
-            usbd.attach(port);
+            usbd.attach_root(port);
         }
     }
     let waits: Vec<Handle> = core::iter::once(usbd.hc.irq).chain(blocks).collect();
@@ -114,11 +128,11 @@ impl Usbd {
                 Event::Port { port } => {
                     let connected = self.hc.connected(port);
                     self.hc.clear_port_changes(port);
-                    let present = self.devices.iter().any(|d| d.port == port);
-                    if connected && !present {
-                        self.attach(port);
-                    } else if !connected && present {
-                        self.detach(port);
+                    let present = self.devices.iter().find(|d| d.parent.is_none() && d.at.root_port == port).map(|d| d.slot);
+                    match (connected, present) {
+                        (true, None) => self.attach_root(port),
+                        (false, Some(slot)) => self.detach(slot),
+                        _ => {}
                     }
                 }
                 Event::Transfer { slot, dci, code, residue, .. } => self.on_transfer(slot, dci, code, residue),
@@ -127,9 +141,16 @@ impl Usbd {
         }
     }
 
-    /// A keyboard report arrived: pass the keys on and ask for the next one.
+    /// A keyboard report or a hub's port changes arrived: pass the keys on,
+    /// or see to the ports; then ask for the next one.
     fn on_transfer(&mut self, slot: u8, dci: u8, code: u8, residue: u32) {
         let Some(d) = self.devices.iter_mut().find(|d| d.slot == slot) else { return };
+        if let Kind::Hub(h) = &d.kind {
+            if h.dci == dci {
+                self.on_hub_change(slot, code, residue);
+            }
+            return;
+        }
         let Kind::Keyboard { dci: kdci, packet, state, buf, trusted } = &mut d.kind else { return };
         if *kdci != dci {
             return;
@@ -152,10 +173,27 @@ impl Usbd {
         }
     }
 
-    fn attach(&mut self, port: u8) {
-        match self.configure(port) {
+    fn attach_root(&mut self, port: u8) {
+        match self.hc.reset_root_port(port) {
+            Ok(speed) => self.attach(Location::root(port), speed, None),
+            Err(e) => println!("usbd: port {port}: device not usable: {e:?}"),
+        }
+    }
+
+    /// Enumerates a device whose port has been reset: address, descriptors,
+    /// configuration, then the class driver's own setup. A hub's ports are
+    /// then powered and scanned in turn.
+    fn attach(&mut self, at: Location, speed: u8, parent: Option<(u8, u8)>) {
+        let configured = self.hc.address_device(at, speed).and_then(|slot| {
+            let r = self.configure_slot(at, slot, speed, parent);
+            if r.is_err() {
+                self.hc.disable_slot(slot);
+            }
+            r
+        });
+        match configured {
             Ok(d) => {
-                println!("usbd: port {port}: {}", d.name);
+                println!("usbd: port {at}: {}", d.name);
                 if let Kind::Storage(s) = &d.kind {
                     if let Some(m) = self.media {
                         let w = Writer::new(msg::ATTACHED)
@@ -167,16 +205,127 @@ impl Usbd {
                         let _ = rt::send(m, &w, &[]);
                     }
                 }
+                let hub = match &d.kind {
+                    Kind::Hub(h) => Some((d.slot, h.ports, h.dci, h.buf.phys, h.packet)),
+                    _ => None,
+                };
                 self.devices.push(d);
+                if let Some((slot, ports, dci, phys, packet)) = hub {
+                    for p in 1..=ports {
+                        self.hub_port(slot, p);
+                    }
+                    // From now on the hub says when a port changes.
+                    if let Err(e) = self.hc.queue_in(slot, dci, phys, packet as u32) {
+                        println!("usbd: port {at}: hub won't report changes: {e:?}");
+                    }
+                }
             }
-            Err(e) => println!("usbd: port {port}: device not usable: {e:?}"),
+            Err(e) => println!("usbd: port {at}: device not usable: {e:?}"),
         }
     }
 
-    fn detach(&mut self, port: u8) {
-        let Some(i) = self.devices.iter().position(|d| d.port == port) else { return };
+    /// A hub's status-change endpoint reported: see to each port it names
+    /// (and acknowledge hub-wide changes), then listen again.
+    fn on_hub_change(&mut self, slot: u8, code: u8, residue: u32) {
+        let Some(Kind::Hub(h)) = self.devices.iter().find(|d| d.slot == slot).map(|d| &d.kind) else { return };
+        let (dci, packet, ports, phys) = (h.dci, h.packet, h.ports, h.buf.phys);
+        if code != usb::trb::SUCCESS && code != usb::trb::SHORT_PACKET {
+            println!("usbd: hub on slot {slot}: status endpoint failed (code {code}); not listening");
+            return;
+        }
+        let n = (packet as usize).saturating_sub(residue as usize);
+        let bitmap: Vec<u8> = h.buf.slice()[..n].to_vec();
+        if bitmap.first().is_some_and(|b| b & 1 != 0) {
+            // Local power or over-current on the hub itself: acknowledge it.
+            if let Some(s) = self.hc.control_in(slot, Setup::hub_status()).ok().and_then(|b| PortStatus::parse(&b)) {
+                for f in [0u16, 1].into_iter().filter(|f| s.change & 1 << f != 0) {
+                    let _ = self.hc.control_out(slot, Setup::hub_clear_feature(f));
+                }
+            }
+        }
+        for p in hub::changed_ports(&bitmap, ports).collect::<Vec<_>>() {
+            self.hub_port(slot, p);
+        }
+        if self.devices.iter().any(|d| d.slot == slot) {
+            if let Err(e) = self.hc.queue_in(slot, dci, phys, packet as u32) {
+                println!("usbd: hub on slot {slot}: cannot re-arm: {e:?}");
+            }
+        }
+    }
+
+    /// Looks at one hub port: acknowledges its changes, then attaches a
+    /// device that arrived (or came back) and detaches one that left.
+    fn hub_port(&mut self, hub_slot: u8, port: u8) {
+        let Some(h) = self.devices.iter().find(|d| d.slot == hub_slot) else { return };
+        let (hub_at, hub_speed) = (h.at, h.speed);
+        let status = match self.hc.control_in(hub_slot, Setup::hub_port_status(port)).map(|b| PortStatus::parse(&b)) {
+            Ok(Some(s)) => s,
+            Ok(None) | Err(_) => {
+                println!("usbd: port {hub_at}.{port}: the hub won't say what's there");
+                return;
+            }
+        };
+        for f in status.changes_to_clear() {
+            let _ = self.hc.control_out(hub_slot, Setup::hub_clear_port_feature(port, f));
+        }
+        let child = self.devices.iter().find(|d| d.parent == Some((hub_slot, port))).map(|d| d.slot);
+        // A connection change while present means it was unplugged and plugged back in.
+        let replugged = status.change & 1 != 0;
+        if let Some(c) = child {
+            if !status.connected() || replugged {
+                self.detach(c);
+            } else {
+                return;
+            }
+        }
+        if !status.connected() {
+            return;
+        }
+        rt::sleep_us(100_000); // connect debounce (USB 2.0 §7.1.7.3)
+        let speed = match self.hub_reset_port(hub_slot, port) {
+            Ok(s) => s,
+            Err(e) => {
+                println!("usbd: port {hub_at}.{port}: reset failed: {e:?}");
+                return;
+            }
+        };
+        match hub_at.child(hub_slot, hub_speed, port, speed) {
+            Some(at) => self.attach(at, speed, Some((hub_slot, port))),
+            None => println!("usbd: port {hub_at}.{port}: too deep (five hubs at most) or past port 15"),
+        }
+    }
+
+    /// Resets a hub port (USB 2.0 §11.24.2.13) and returns the speed of the
+    /// device on it.
+    fn hub_reset_port(&mut self, hub_slot: u8, port: u8) -> Result<u8, Error> {
+        self.hc.control_out(hub_slot, Setup::hub_set_port_feature(port, hub::PORT_RESET))?;
+        let start = rt::now_us();
+        loop {
+            rt::sleep_us(10_000);
+            let s = PortStatus::parse(&self.hc.control_in(hub_slot, Setup::hub_port_status(port))?).ok_or(Error::Descriptor)?;
+            if s.reset_done() && !s.resetting() {
+                self.hc.control_out(hub_slot, Setup::hub_clear_port_feature(port, hub::C_PORT_RESET))?;
+                if !(s.connected() && s.enabled()) {
+                    return Err(Error::PortReset);
+                }
+                rt::sleep_us(10_000); // reset recovery (USB 2.0 §7.1.7.5)
+                return Ok(s.speed());
+            }
+            if rt::now_us() - start > 500_000 {
+                return Err(Error::Timeout);
+            }
+        }
+    }
+
+    /// Takes a device away, and everything behind it if it's a hub.
+    fn detach(&mut self, slot: u8) {
+        let children: Vec<u8> = self.devices.iter().filter(|d| d.parent.is_some_and(|(h, _)| h == slot)).map(|d| d.slot).collect();
+        for c in children {
+            self.detach(c);
+        }
+        let Some(i) = self.devices.iter().position(|d| d.slot == slot) else { return };
         let mut d = self.devices.remove(i);
-        println!("usbd: port {port}: {} removed", d.name);
+        println!("usbd: port {}: {} removed", d.at, d.name);
         match &mut d.kind {
             Kind::Keyboard { state, .. } => {
                 let mut events = Vec::new();
@@ -193,23 +342,13 @@ impl Usbd {
                     let _ = rt::send(m, &Writer::new(msg::DETACHED).str(msg::SERIAL, &s.serial).finish(), &[]);
                 }
             }
-            Kind::Other => {}
+            Kind::Hub(_) | Kind::Other => {}
         }
         self.hc.disable_slot(d.slot);
     }
 
-    /// Enumerates the device on `port`: reset, address, descriptors,
-    /// configuration, then the class driver's own setup.
-    fn configure(&mut self, port: u8) -> Result<Device, Error> {
-        let (slot, speed) = self.hc.address_device(port)?;
-        let result = self.configure_slot(port, slot, speed);
-        if result.is_err() {
-            self.hc.disable_slot(slot);
-        }
-        result
-    }
-
-    fn configure_slot(&mut self, port: u8, slot: u8, speed: u8) -> Result<Device, Error> {
+    fn configure_slot(&mut self, at: Location, slot: u8, speed: u8, parent: Option<(u8, u8)>) -> Result<Device, Error> {
+        let device = |name: String, kind: Kind| Device { slot, at, speed, parent, name, kind };
         let hc = &mut self.hc;
         // The first 8 bytes say how big the control endpoint's packets are.
         let head = hc.control_in(slot, Setup::get_descriptor(setup::DESC_DEVICE, 0, 0, 8))?;
@@ -239,8 +378,26 @@ impl Usbd {
             .interfaces
             .iter()
             .find(|i| i.class == desc::CLASS_MASS_STORAGE && i.subclass == bot::SUBCLASS_SCSI && i.protocol == bot::PROTOCOL_BULK_ONLY);
-        if cfg.interfaces.iter().any(|i| i.class == desc::CLASS_HUB) || d.class == desc::CLASS_HUB {
-            return Ok(Device { slot, port, name: alloc::format!("{name}: a hub (not supported yet)"), kind: Kind::Other });
+        if let Some(i) = cfg.interfaces.iter().find(|i| i.class == desc::CLASS_HUB) {
+            if speed >= usb::ctx::SUPER_SPEED {
+                // Its USB 2 half, on the paired USB 2 port, carries its devices.
+                return Ok(device(alloc::format!("{name} → USB 3 hub (its devices come through its USB 2 half)"), Kind::Other));
+            }
+            let ep = *i.endpoints.iter().find(|e| e.is_in() && e.transfer == Transfer::Interrupt).ok_or(Error::Descriptor)?;
+            let hd = hub::descriptor(&hc.control_in(slot, Setup::hub_get_descriptor(71))?).ok_or(Error::Descriptor)?;
+            hc.control_out(slot, Setup::set_configuration(cfg.value))?;
+            let think_time = if speed == usb::ctx::HIGH_SPEED { hd.think_time } else { 0 };
+            hc.set_hub(slot, usb::ctx::HubInfo { ports: hd.ports, think_time })?;
+            hc.configure_endpoints(slot, speed, &[ep])?;
+            for p in 1..=hd.ports {
+                hc.control_out(slot, Setup::hub_set_port_feature(p, hub::PORT_POWER))?;
+            }
+            // Wait for power to be good (at least 100 ms, as some hubs say 0).
+            rt::sleep_us(hd.power_on_ms.max(100) as u64 * 1000);
+            let buf = DmaBuffer::new(4096).map_err(|_| Error::NoMemory)?;
+            let packet = ep.max_packet.clamp(1, 64);
+            let tier = if at.tier >= hub::MAX_TIERS { " (too deep for more hubs)" } else { "" };
+            return Ok(device(alloc::format!("{name} → hub, {} ports{tier}", hd.ports), Kind::Hub(Hub { dci: ep.dci(), packet, ports: hd.ports, buf })));
         }
         if let Some(i) = keyboard {
             let ep = *i.endpoints.iter().find(|e| e.is_in() && e.transfer == Transfer::Interrupt).ok_or(Error::Descriptor)?;
@@ -254,12 +411,7 @@ impl Usbd {
             hc.queue_in(slot, ep.dci(), buf.phys, packet as u32)?;
             let trusted = rt::now_us() - self.started < STARTUP_WINDOW_US;
             let note = if trusted { "" } else { " (plugged in after startup: it can type, not approve)" };
-            return Ok(Device {
-                slot,
-                port,
-                name: alloc::format!("{name} → keyboard{note}"),
-                kind: Kind::Keyboard { dci: ep.dci(), packet, state: Keyboard::default(), buf, trusted },
-            });
+            return Ok(device(alloc::format!("{name} → keyboard{note}"), Kind::Keyboard { dci: ep.dci(), packet, state: Keyboard::default(), buf, trusted }));
         }
         if let Some(i) = storage {
             let bin = *i.endpoints.iter().find(|e| e.is_in() && e.transfer == Transfer::Bulk).ok_or(Error::Descriptor)?;
@@ -272,7 +424,7 @@ impl Usbd {
             let _ = hc.control_in(slot, Setup::bot_get_max_lun(s.interface));
             let label = s.start(hc, slot)?;
             if s.serial.is_empty() {
-                s.serial = alloc::format!("usb-{port}");
+                s.serial = alloc::format!("usb-{at}");
             }
             let size = s.blocks * s.block_size as u64;
             let label = if label.is_empty() { product } else { label };
@@ -280,9 +432,9 @@ impl Usbd {
             if s.block_size != 512 {
                 return Err(Error::BlockSize(s.block_size));
             }
-            return Ok(Device { slot, port, name, kind: Kind::Storage(s) });
+            return Ok(device(name, Kind::Storage(s)));
         }
-        Ok(Device { slot, port, name: alloc::format!("{name} (no driver for it yet)"), kind: Kind::Other })
+        Ok(device(alloc::format!("{name} (no driver for it yet)"), Kind::Other))
     }
 
     /// One block request from mediad; returns the reply.

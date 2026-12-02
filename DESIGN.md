@@ -781,3 +781,22 @@ week, even on a budget. Every number here is an upper bound on Claude's part.
      autonegotiation, interrupts off in the scheduler, the TPM's orderly
      shutdown.
    - What none of that replaces is real hardware.
+
+### After the M2 follow-ups: laptop keyboards and hubs (Dec 2026)
+**What we learned**
+1. **Even I/O ports can be capabilities.** x86 port I/O looks global, but
+   one handle per port range, checked by Keel on each access, gives inputd
+   the PS/2 controller's two ports and nothing else. That is the same rule
+   as memory-mapped devices, kept for the oldest interface on the machine.
+2. **A byte can mean two things.** In Scan Code Set 1, left Shift's release
+   and the keyboard's "self-test passed" are both 0xAA. The host tests
+   passed because they never released Shift. The first typed sentence in
+   QEMU showed it. The decoder now reads 0xAA by context, and the test that
+   catches it is in `lib/ps2`.
+3. **Hubs were a data problem more than a driver problem.** Once a device's
+   place was a value (root port, route string, translator), enumeration
+   behind a hub was the root-port path with a different reset. Recursive
+   detach was a few lines. The hub code worked on its first boot in QEMU.
+4. **Know what the emulator can't show.** QEMU's hub is full-speed, so the
+   high-speed and USB 3 hub paths are host-tested only. The docs say so,
+   instead of counting two passing QEMU runs as coverage of all three.

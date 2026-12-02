@@ -30,6 +30,8 @@ pub struct SysInfo {
     pub image: String,
     /// The TPM's CRB page, for vaultd (which seals the Vault's key to it).
     pub tpm: Option<u64>,
+    /// An i8042 PS/2 controller (a laptop's built-in keyboard): its IRQ 1.
+    pub ps2: Option<Arc<crate::object::Interrupt>>,
 }
 
 fn find<'a>(bundle: &'a [BundleEntry], name: &str) -> Option<&'a BundleEntry> {
@@ -101,13 +103,19 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
 
     // inputd: the first virtio keyboard, and USB keyboards through usbd.
     let virtio_kbd = devices.iter().find(|d| d.vendor == 0x1AF4 && d.device == 0x1052).and_then(device_handle);
-    if virtio_kbd.is_some() || xhci.is_some() {
+    if virtio_kbd.is_some() || xhci.is_some() || sys.ps2.is_some() {
         let mut h = vec![("events", events_driver), ("chord", chord_driver)];
         if let Some(dev) = virtio_kbd {
             h.push(("device", dev));
         }
         if xhci.is_some() {
             h.push(("usb", keys_inputd));
+        }
+        // The PS/2 controller: its data and command ports, and IRQ 1. Only these.
+        if let Some(irq) = sys.ps2.clone() {
+            h.push(("ps2.data", Handle::new(Object::IoPorts { base: 0x60, len: 1 }, rights::READ | rights::WRITE)));
+            h.push(("ps2.cmd", Handle::new(Object::IoPorts { base: 0x64, len: 1 }, rights::READ | rights::WRITE)));
+            h.push(("ps2.irq", Handle::new(Object::Interrupt(irq), rights::READ)));
         }
         start_one(&bundle, "inputd", h, vec![]);
     } else {

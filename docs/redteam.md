@@ -268,7 +268,9 @@ so they are upper bounds for Atrium.
     startup can now type but not approve (checked in QEMU). That is a first
     step: a hostile device plugged in before boot is still trusted, and a
     late keyboard can still type commands. Pairing new keyboards from a
-    trusted one is the fuller answer.
+    trusted one is the fuller answer. A PS/2 keyboard counts as built in
+    (laptops have no PS/2 port to plug into). A desktop's PS/2 port is
+    the same case as a device plugged in before boot.
 - **Undo by cause.** 6/6 change tasks undo exactly. The revert conflict rate in
   normal use isn't measured. Delegation with and without the timeline needs a
   user study.

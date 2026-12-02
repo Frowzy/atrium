@@ -38,6 +38,8 @@ pub mod nr {
     pub const PCI_BAR: u64 = 52;
     pub const PCI_IRQ: u64 = 53;
     pub const PCI_INFO: u64 = 54;
+    pub const IO_IN: u64 = 55;
+    pub const IO_OUT: u64 = 56;
 }
 
 /// Raw system call; returns (rax, rdx).
@@ -276,6 +278,20 @@ pub mod pci {
     pub fn info(dev: Handle) -> Result<(u16, u16, u8, u8)> {
         let (id, cls) = check(syscall(nr::PCI_INFO, dev.0, 0, 0, 0, 0))?;
         Ok(((id >> 16) as u16, id as u16, (cls >> 8) as u8, cls as u8))
+    }
+}
+
+// ------------------------------------------------------------------ I/O ports
+
+/// I/O ports a handle grants (offsets are relative to its range).
+pub mod io {
+    use super::*;
+
+    pub fn inb(h: Handle, offset: u16) -> Result<u8> {
+        check(syscall(nr::IO_IN, h.0, offset as u64, 1, 0, 0)).map(|(v, _)| v as u8)
+    }
+    pub fn outb(h: Handle, offset: u16, v: u8) -> Result<()> {
+        check(syscall(nr::IO_OUT, h.0, offset as u64, 1, v as u64, 0)).map(|_| ())
     }
 }
 

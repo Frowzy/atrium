@@ -5,7 +5,8 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use rt::{DmaBuffer, Handle, pci, println};
-use usb::ctx::{self, Input};
+use usb::ctx::{self, HubInfo, Input};
+use usb::hub::Location;
 use usb::desc;
 use usb::ring::{EventRing, Ring, TrbMem};
 use usb::setup::Setup;
@@ -83,7 +84,9 @@ impl TransferRing {
 
 struct Slot {
     id: u8,
-    port: u8,
+    at: Location,
+    /// Set once the device turns out to be a hub.
+    hub: Option<HubInfo>,
     speed: u8,
     max_packet0: u16,
     /// The device (output) context the controller writes.
@@ -389,9 +392,9 @@ impl Xhci {
         self.w32(self.portsc_at(port), (sc & PORT_PRESERVE) | (sc & PORT_CHANGES));
     }
 
-    /// Resets a port so the device on it is enabled; returns its speed.
+    /// Resets a root port so the device on it is enabled; returns its speed.
     /// USB 3 ports enable themselves after link training.
-    fn reset_port(&mut self, port: u8) -> Result<u8, Error> {
+    pub fn reset_root_port(&mut self, port: u8) -> Result<u8, Error> {
         let sc = self.portsc(port);
         if !self.usb3[port as usize] || sc & PORT_PED == 0 {
             self.w32(self.portsc_at(port), (sc & PORT_PRESERVE) | PORT_PR);
@@ -406,10 +409,9 @@ impl Xhci {
         Ok(((sc >> 10) & 0xF) as u8)
     }
 
-    /// Resets the port, gets a slot, and addresses the device; returns
-    /// (slot, speed).
-    pub fn address_device(&mut self, port: u8) -> Result<(u8, u8), Error> {
-        let speed = self.reset_port(port)?;
+    /// Gets a slot for a device whose port has been reset (on the root hub
+    /// or a hub's), and addresses it; returns the slot.
+    pub fn address_device(&mut self, at: Location, speed: u8) -> Result<u8, Error> {
         let id = self.command(Trb::enable_slot())?;
         let made = (|| {
             let out = DmaBuffer::new(4096).map_err(|_| Error::NoMemory)?;
@@ -432,17 +434,24 @@ impl Xhci {
             let mut i = Input { buf: input.slice(), size: self.ctx_size };
             i.clear();
             i.set_add(0b11);
-            i.slot(speed, port, 1);
+            i.slot_at(speed, &at, 1, None);
             i.endpoint(1, ctx::EP_CONTROL, max_packet0, 0, 0, ep0.mem.phys, 8);
         }
         let input_phys = input.phys;
-        self.slots.push(Slot { id, port, speed, max_packet0, _out: out, input, ctrl, rings: alloc::vec![(1, ep0)] });
+        self.slots.push(Slot { id, at, hub: None, speed, max_packet0, _out: out, input, ctrl, rings: alloc::vec![(1, ep0)] });
         if let Err(e) = self.command(Trb::address_device(input_phys, id)) {
             self.disable_slot(id);
             return Err(e);
         }
         rt::sleep_us(2_000); // SET_ADDRESS recovery
-        Ok((id, speed))
+        Ok(id)
+    }
+
+    /// Marks a slot as a hub; the next Configure Endpoint tells the
+    /// controller (it needs to know before devices behind it are addressed).
+    pub fn set_hub(&mut self, id: u8, hub: HubInfo) -> Result<(), Error> {
+        self.slot(id)?.hub = Some(hub);
+        Ok(())
     }
 
     pub fn disable_slot(&mut self, id: u8) {
@@ -478,7 +487,7 @@ impl Xhci {
     pub fn configure_endpoints(&mut self, id: u8, speed: u8, eps: &[Endpoint]) -> Result<(), Error> {
         let size = self.ctx_size;
         let s = self.slot(id)?;
-        let port = s.port;
+        let (at, hub) = (s.at, s.hub);
         let mut flags = 1u32;
         let mut entries = 1u8;
         for e in eps {
@@ -493,7 +502,7 @@ impl Xhci {
         let mut i = Input { buf: s.input.slice(), size };
         i.clear();
         i.set_add(flags);
-        i.slot(speed, port, entries);
+        i.slot_at(speed, &at, entries, hub);
         for e in eps {
             let ring = rings.iter().find(|(d, _)| *d == e.dci()).map(|(_, p)| *p).unwrap_or(0);
             let avg = if e.transfer == desc::Transfer::Bulk { 3072 } else { e.max_packet };

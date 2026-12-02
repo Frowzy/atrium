@@ -1283,9 +1283,23 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
         s,
         "Atrium booted in QEMU (TCG, no KVM) with the Vault on {} and the {} attached, imported it with mediad (v2 heuristics and duplicate detection, as shipped), then had {} inputs typed into the Prompt over QMP on a {}. Claude was {}, over our own TLS 1.3 on the {} network card. Each turn's result line was compared with the host simulator running the oracle programs on the same inputs in the same order{}.\n",
         if args.iter().any(|a| a == "--nvme") { "an NVMe controller" } else { "a virtio disk" },
-        if args.iter().any(|a| a == "--usb") { "USB stick (xHCI, mass storage)" } else { "500-file stick" },
+        if args.iter().any(|a| a == "--hub") {
+            "USB stick behind two hubs (xHCI, mass storage)"
+        } else if args.iter().any(|a| a == "--usb") {
+            "USB stick (xHCI, mass storage)"
+        } else {
+            "500-file stick"
+        },
         inputs.len(),
-        if args.iter().any(|a| a == "--usb") { "USB keyboard" } else { "virtio keyboard" },
+        if args.windows(2).any(|w| w[0] == "--keyboard" && w[1] == "ps2") {
+            "PS/2 keyboard (i8042)"
+        } else if args.iter().any(|a| a == "--hub") {
+            "USB keyboard behind a hub"
+        } else if args.iter().any(|a| a == "--usb") {
+            "USB keyboard"
+        } else {
+            "virtio keyboard"
+        },
         if real { "the **real model** (claude-opus-5-5)" } else { "the **mock** Messages API playing the benchmark oracle (same programs as the simulator)" },
         if nic.as_deref() == Some("igb") { "Intel 82576 (igb)" } else { "virtio" },
         if real { ", so a mismatch means Claude chose a different program than the oracle (better or worse: check it against the truth)" } else { ", so a mismatch means the simulator and the real servers have drifted apart" }

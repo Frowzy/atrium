@@ -15,6 +15,7 @@ mod cpu;
 mod display;
 mod fwcfg;
 mod init;
+mod ioapic;
 mod loader;
 mod log;
 mod mem;
@@ -112,6 +113,7 @@ pub extern "sysv64" fn keel_entry(info: &'static BootInfo) -> ! {
         boot_key: info.signing_key,
         image: image.clone(),
         tpm: acpi.tpm_crb,
+        ps2: None,
     };
 
     smp::start_aps(&acpi);
@@ -134,6 +136,18 @@ pub extern "sysv64" fn keel_entry(info: &'static BootInfo) -> ! {
     }
     let mut sys = sys;
     sys.power = power::start(&acpi);
+    // An i8042 answers on port 0x64 (absent, the bus floats to 0xFF).
+    if unsafe { x86::inb(0x64) } != 0xFF {
+        if let Ok(irq) = object::allocate_interrupt() {
+            match ioapic::route_isa(&acpi, 1, irq.vector, cpu::all()[0].apic_id) {
+                Ok(gsi) => {
+                    kprintln!("PS/2 controller present: IRQ 1 (GSI {gsi}) → vector {:#x}", irq.vector);
+                    sys.ps2 = Some(irq);
+                }
+                Err(e) => kprintln!("PS/2 controller present, but {e}"),
+            }
+        }
+    }
     init::start(info, &devices, sys);
     unsafe { x86::cli() };
     sched::idle_loop()

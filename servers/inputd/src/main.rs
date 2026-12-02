@@ -1,9 +1,12 @@
-//! inputd: the virtio-input keyboard driver. Turns device events into key
-//! and text events for the conductor (US layout in M0).
+//! inputd: the keyboard server. Drives virtio-input and PS/2 (i8042)
+//! keyboards and takes keys from USB keyboards (via usbd); turns them into
+//! key and text events for the conductor (US layout for now).
 #![no_std]
 #![no_main]
 
 extern crate alloc;
+
+mod ps2;
 
 use alloc::vec::Vec;
 use rt::proto::{Reader, Writer, input};
@@ -22,7 +25,21 @@ fn main(mut boot: Bootstrap) {
     let usb = boot.take("usb");
     let events = boot.take("events").expect("no events channel");
     let chord = boot.take("chord");
-    if let Err(e) = run(dev, usb, events, chord) {
+    // A PS/2 controller: a laptop's built-in keyboard.
+    let ps2 = match (boot.take("ps2.data"), boot.take("ps2.cmd"), boot.take("ps2.irq")) {
+        (Some(d), Some(c), Some(i)) => match ps2::Ps2::open(d, c, i) {
+            Ok(p) => {
+                println!("inputd: PS/2 keyboard ready");
+                Some(p)
+            }
+            Err(e) => {
+                println!("inputd: no PS/2 keyboard ({e})");
+                None
+            }
+        },
+        _ => None,
+    };
+    if let Err(e) = run(dev, usb, ps2, events, chord) {
         println!("inputd: device setup failed: {e:?}");
     }
 }
@@ -152,7 +169,7 @@ impl Virtio {
     }
 }
 
-fn run(dev: Option<Handle>, usb: Option<Handle>, events: Handle, chord: Option<Handle>) -> rt::Result<()> {
+fn run(dev: Option<Handle>, usb: Option<Handle>, mut ps2: Option<ps2::Ps2>, events: Handle, chord: Option<Handle>) -> rt::Result<()> {
     let mut virtio = match dev {
         Some(d) => Some(open_virtio(d)?),
         None => None,
@@ -171,6 +188,7 @@ fn run(dev: Option<Handle>, usb: Option<Handle>, events: Handle, chord: Option<H
     let irq_at = slot(virtio.as_ref().map(|v| v.irq));
     let chord_at = slot(chord);
     let usb_at = slot(usb);
+    let ps2_at = slot(ps2.as_ref().map(|p| p.irq));
     // The USB key being held, whether its keyboard is trusted, and when it next repeats.
     let mut held: Option<(u16, bool, u64)> = None;
     loop {
@@ -191,6 +209,12 @@ fn run(dev: Option<Handle>, usb: Option<Handle>, events: Handle, chord: Option<H
         if which.is_some() && which == irq_at {
             if let Some(v) = virtio.as_mut() {
                 v.service(&mut keys)?;
+            }
+        }
+        // A built-in keyboard: trusted, and it repeats keys itself.
+        if which.is_some() && which == ps2_at {
+            if let Some(p) = ps2.as_mut() {
+                p.service(|code, value| keys.key(code, value, true))?;
             }
         }
         // USB keys: always drained first, so a release that has arrived

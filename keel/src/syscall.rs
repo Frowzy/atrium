@@ -34,6 +34,8 @@ pub mod nr {
     pub const PCI_BAR: u64 = 52;
     pub const PCI_IRQ: u64 = 53;
     pub const PCI_INFO: u64 = 54;
+    pub const IO_IN: u64 = 55;
+    pub const IO_OUT: u64 = 56;
 }
 
 global_asm!(
@@ -230,6 +232,38 @@ fn dispatch(n: u64, a: [u64; 5], second: &mut u64) -> Result<u64, Error> {
             Ok(irq.ack())
         }
         nr::PCI_READ | nr::PCI_WRITE | nr::PCI_BAR | nr::PCI_IRQ | nr::PCI_INFO => pci_call(&p, n, a, second),
+        // a = (handle, offset in the range, width 1/2/4, value for OUT)
+        nr::IO_IN | nr::IO_OUT => {
+            let h = get(&p, a[0])?;
+            let Object::IoPorts { base, len } = h.object else { return Err(Error::WrongType) };
+            let width = a[2];
+            if !matches!(width, 1 | 2 | 4) || a[1] + width > len as u64 {
+                return Err(Error::InvalidArgs);
+            }
+            let port = base + a[1] as u16;
+            unsafe {
+                if n == nr::IO_IN {
+                    if h.rights & rights::READ == 0 {
+                        return Err(Error::AccessDenied);
+                    }
+                    Ok(match width {
+                        1 => x86::inb(port) as u64,
+                        2 => x86::inw(port) as u64,
+                        _ => x86::inl(port) as u64,
+                    })
+                } else {
+                    if h.rights & rights::WRITE == 0 {
+                        return Err(Error::AccessDenied);
+                    }
+                    match width {
+                        1 => x86::outb(port, a[3] as u8),
+                        2 => x86::outw(port, a[3] as u16),
+                        _ => x86::outl(port, a[3] as u32),
+                    }
+                    Ok(0)
+                }
+            }
+        }
         _ => Err(Error::NotSupported),
     }
 }

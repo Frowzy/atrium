@@ -61,6 +61,8 @@ pub struct Acpi {
     pub ssdts: Vec<Vec<u8>>,
     /// A TPM 2.0 with the CRB interface: its control area's address.
     pub tpm_crb: Option<u64>,
+    /// MADT interrupt source overrides: (ISA IRQ, GSI, MPS INTI flags).
+    pub overrides: Vec<(u8, u32, u16)>,
 }
 
 impl Acpi {
@@ -167,6 +169,7 @@ fn parse_madt(t: &[u8], acpi: &mut Acpi) {
                 let flags = u32_at(e, 4);
                 acpi.cpus.push(Cpu { apic_id: e[3] as u32, enabled: flags & 1 != 0 });
             }
+            2 if len >= 10 => acpi.overrides.push((e[3], u32_at(e, 4), u16_at(e, 8))),
             1 if len >= 12 => {
                 acpi.ioapics.push(IoApic { id: e[2], address: u32_at(e, 4) as u64, gsi_base: u32_at(e, 8) })
             }
