@@ -8,6 +8,10 @@ publish.workspace = true
 bootinfo = { path = "../lib/bootinfo" }
 x86 = { path = "../lib/x86" }
 elf = { path = "../lib/elf" }
+sysimage = { path = "../lib/sysimage" }
+
+[build-dependencies]
+crypto = { path = "../lib/crypto" }
 
 [[bin]]
 name = "ignition"

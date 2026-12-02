@@ -70,7 +70,9 @@ name = "ignition"
 version = "0.1.0"
 dependencies = [
  "bootinfo",
+ "crypto",
  "elf",
+ "sysimage",
  "x86",
 ]
 
@@ -156,6 +158,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sysimage"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
 name = "tls"
 version = "0.1.0"
 dependencies = [
@@ -196,6 +205,7 @@ dependencies = [
  "nvme",
  "rt",
  "shell",
+ "sysimage",
  "vault",
  "virtio",
 ]
@@ -213,6 +223,7 @@ version = "0.1.0"
 dependencies = [
  "rt",
  "shell",
+ "sysimage",
  "web",
 ]
 
@@ -238,6 +249,7 @@ dependencies = [
  "gfx",
  "media",
  "shell",
+ "sysimage",
  "ui",
  "vault",
  "web",

@@ -15,36 +15,154 @@ use virtio::blk::Blk;
 
 rt::entry!(main);
 
-/// The Vault's disk: NVMe on real machines, virtio-blk in plain QEMU.
-enum Disk {
+/// The disk: NVMe on real machines, virtio-blk in plain QEMU.
+enum Dev {
     Virtio(Blk),
     Nvme(nvme::Nvme),
 }
 
-impl BlockDevice for Disk {
+impl Dev {
     fn sectors(&self) -> u64 {
         match self {
-            Disk::Virtio(b) => b.sectors,
-            Disk::Nvme(n) => n.sectors,
+            Dev::Virtio(b) => b.sectors,
+            Dev::Nvme(n) => n.sectors,
         }
     }
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), vault::Error> {
         match self {
-            Disk::Virtio(b) => b.read(sector, buf).map_err(|_| vault::Error::Io),
-            Disk::Nvme(n) => n.read(sector, buf).map_err(|_| vault::Error::Io),
+            Dev::Virtio(b) => b.read(sector, buf).map_err(|_| vault::Error::Io),
+            Dev::Nvme(n) => n.read(sector, buf).map_err(|_| vault::Error::Io),
         }
     }
     fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), vault::Error> {
         match self {
-            Disk::Virtio(b) => b.write(sector, buf).map_err(|_| vault::Error::Io),
-            Disk::Nvme(n) => n.write(sector, buf).map_err(|_| vault::Error::Io),
+            Dev::Virtio(b) => b.write(sector, buf).map_err(|_| vault::Error::Io),
+            Dev::Nvme(n) => n.write(sector, buf).map_err(|_| vault::Error::Io),
         }
     }
     fn flush(&mut self) -> Result<(), vault::Error> {
         match self {
-            Disk::Virtio(b) => b.flush().map_err(|_| vault::Error::Io),
-            Disk::Nvme(n) => n.flush().map_err(|_| vault::Error::Io),
+            Dev::Virtio(b) => b.flush().map_err(|_| vault::Error::Io),
+            Dev::Nvme(n) => n.flush().map_err(|_| vault::Error::Io),
         }
+    }
+}
+
+/// What the Vault sees: the whole disk, or on an A/B system disk its
+/// "atrium-vault" partition. `boot` is the boot control block's sector.
+struct Disk {
+    dev: Dev,
+    first: u64,
+    sectors: u64,
+    boot: Option<u64>,
+    /// The A and B slots: (first LBA, sectors).
+    slots: Option<[(u64, u64); 2]>,
+    /// An install in progress: (slot, bytes expected, bytes written).
+    install: Option<(u8, u64, u64)>,
+}
+
+impl Disk {
+    /// Looks for Atrium's GPT; without one, the Vault is the whole disk.
+    fn new(dev: Dev) -> Disk {
+        let whole = dev.sectors();
+        let mut d = Disk { first: 0, sectors: whole, boot: None, slots: None, install: None, dev };
+        let mut lba1 = alloc::vec![0u8; 512];
+        if d.dev.read(1, &mut lba1).is_err() {
+            return d;
+        }
+        let Some(t) = sysimage::gpt::header(&lba1) else { return d };
+        let mut entries = alloc::vec![0u8; (t.count as usize * t.entry_size as usize).div_ceil(512) * 512];
+        if d.dev.read(t.entries_lba, &mut entries).is_err() {
+            return d;
+        }
+        if let Some(p) = sysimage::gpt::find(&entries, &t, "atrium-vault") {
+            d.first = p.first;
+            d.sectors = p.sectors();
+            println!("vaultd: system disk: the Vault is the \"atrium-vault\" partition ({} MiB)", p.sectors() / 2048);
+        }
+        d.boot = sysimage::gpt::find(&entries, &t, "atrium-boot").map(|p| p.first);
+        if let (Some(a), Some(b)) = (sysimage::gpt::find(&entries, &t, "atrium-a"), sysimage::gpt::find(&entries, &t, "atrium-b")) {
+            d.slots = Some([(a.first, a.sectors()), (b.first, b.sectors())]);
+        }
+        d
+    }
+
+    fn bcb(&mut self) -> Result<(u64, sysimage::bcb::Bcb), String> {
+        let at = self.boot.ok_or("not an A/B system disk")?;
+        let mut sector = alloc::vec![0u8; 512];
+        self.dev.read(at, &mut sector).map_err(|e| alloc::format!("{e:?}"))?;
+        Ok((at, sysimage::bcb::Bcb::decode(&sector).ok_or("the boot control block is damaged")?))
+    }
+
+    /// One step of writing a new image into the slot that isn't running.
+    fn install(&mut self, step: u8, size_or_offset: u64, data: &[u8]) -> Result<String, String> {
+        let slots = self.slots.ok_or("not an A/B system disk")?;
+        match step {
+            0 => {
+                let (_, b) = self.bcb()?;
+                let target = 1 - b.active;
+                if size_or_offset.div_ceil(512) + 1 > slots[target as usize].1 {
+                    return Err(String::from("the image is bigger than its slot"));
+                }
+                self.install = Some((target, size_or_offset, 0));
+                Ok(alloc::format!("writing slot {}", if target == 0 { "A" } else { "B" }))
+            }
+            1 => {
+                let (target, size, written) = self.install.ok_or("no install in progress")?;
+                if size_or_offset % 512 != 0 || size_or_offset + data.len() as u64 > size {
+                    return Err(String::from("install data out of order"));
+                }
+                let mut buf = data.to_vec();
+                buf.resize(buf.len().div_ceil(512) * 512, 0);
+                self.dev.write(slots[target as usize].0 + size_or_offset / 512, &buf).map_err(|e| alloc::format!("{e:?}"))?;
+                self.install = Some((target, size, written + data.len() as u64));
+                Ok(String::new())
+            }
+            _ => {
+                let (target, size, written) = self.install.take().ok_or("no install in progress")?;
+                if written != size {
+                    return Err(alloc::format!("only {written} of {size} bytes arrived"));
+                }
+                self.dev.flush().map_err(|e| alloc::format!("{e:?}"))?;
+                let (at, b) = self.bcb()?;
+                self.dev.write(at, &b.install(target).encode()).map_err(|e| alloc::format!("{e:?}"))?;
+                self.dev.flush().map_err(|e| alloc::format!("{e:?}"))?;
+                let name = if target == 0 { "A" } else { "B" };
+                println!("vaultd: wrote {size} bytes into slot {name}; it boots next, on trial");
+                Ok(alloc::format!("installed into slot {name}; it boots next, on trial"))
+            }
+        }
+    }
+
+    /// Marks the running slot good in the boot control block.
+    fn boot_good(&mut self) -> Result<String, String> {
+        let Some(at) = self.boot else { return Ok(String::from("not an A/B system disk")) };
+        let mut sector = alloc::vec![0u8; 512];
+        self.dev.read(at, &mut sector).map_err(|e| alloc::format!("{e:?}"))?;
+        let b = sysimage::bcb::Bcb::decode(&sector).ok_or("the boot control block is damaged")?;
+        let name = if b.active == 0 { "A" } else { "B" };
+        if b.good[b.active as usize] {
+            return Ok(alloc::format!("slot {name} was already known good"));
+        }
+        let g = b.mark_good();
+        self.dev.write(at, &g.encode()).map_err(|e| alloc::format!("{e:?}"))?;
+        self.dev.flush().map_err(|e| alloc::format!("{e:?}"))?;
+        Ok(alloc::format!("slot {name} confirmed good"))
+    }
+}
+
+impl BlockDevice for Disk {
+    fn sectors(&self) -> u64 {
+        self.sectors
+    }
+    fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), vault::Error> {
+        self.dev.read(self.first + sector, buf)
+    }
+    fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), vault::Error> {
+        self.dev.write(self.first + sector, buf)
+    }
+    fn flush(&mut self) -> Result<(), vault::Error> {
+        self.dev.flush()
     }
 }
 
@@ -57,7 +175,7 @@ fn main(mut boot: Bootstrap) {
             Ok(n) => {
                 println!("vaultd: NVMe controller ready: {} sectors of 512 bytes", n.sectors);
                 let serial = n.serial.clone();
-                (Disk::Nvme(n), serial)
+                (Disk::new(Dev::Nvme(n)), serial)
             }
             Err(e) => {
                 println!("vaultd: NVMe setup failed: {e:?}");
@@ -68,7 +186,7 @@ fn main(mut boot: Bootstrap) {
         match Blk::open(dev) {
             Ok(mut b) => {
                 let serial = b.id();
-                (Disk::Virtio(b), serial)
+                (Disk::new(Dev::Virtio(b)), serial)
             }
             Err(e) => {
                 println!("vaultd: disk setup failed: {e:?}");
@@ -219,6 +337,18 @@ fn handle(v: &mut Vault<Disk>, data: &[u8]) -> (Vec<u8>, bool) {
     let Some(r) = Reader::new(data) else { return (err(0, "malformed"), false) };
     let req = r.u32(msg::REQ).unwrap_or(0);
     match r.kind {
+        msg::INSTALL => {
+            let step = r.u8(msg::FLAG).unwrap_or(9);
+            let n = if step == 0 { r.u64(msg::COUNT).unwrap_or(0) } else { r.u64(msg::ID).unwrap_or(0) };
+            match v.device_mut().install(step, n, r.get(msg::CONTENT).unwrap_or(&[])) {
+                Ok(text) => (Writer::new(msg::OK).u32(msg::REQ, req).str(msg::TEXT, &text).finish(), false),
+                Err(e) => (err(req, e), false),
+            }
+        }
+        msg::BOOT_GOOD => match v.device_mut().boot_good() {
+            Ok(text) => (Writer::new(msg::OK).u32(msg::REQ, req).str(msg::TEXT, &text).finish(), false),
+            Err(e) => (err(req, e), false),
+        },
         msg::PUT => {
             let change = Change {
                 id: r.u64(msg::ID),

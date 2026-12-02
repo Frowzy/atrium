@@ -6,6 +6,8 @@
 //!   cargo xtask provenance            fail if any non-workspace crate is in Cargo.lock
 //!   cargo xtask sim [PROGRAM]...      run the shell on Linux, no QEMU (see sim.rs)
 //!   cargo xtask bench [options]       run the benchmark (see bench.rs, bench/README.md)
+//!   cargo xtask disk [--b CURRENT] build target/system.img: GPT, ESP, signed slot A (and B)
+//!   cargo xtask abtest [--nvme]       updates and rollbacks across reboots on that disk
 //!   cargo xtask powercut [--nvme] [--rounds N]
 //!                                     crash QEMU mid-import N times; the Vault must recover
 //!
@@ -24,6 +26,8 @@
 //!   --mock            serve a local mock of the Messages API and point Atrium at it
 //!   --fresh-vault     start with an empty Vault disk (it persists across runs otherwise)
 //!   --nvme            the Vault disk is an NVMe controller (else virtio-blk)
+//!   --system          boot from target/system.img (A/B slots, Vault partition; `cargo xtask disk`)
+//!   --update-on-stick V   with --media: a signed system image V on the stick ("evil": another key)
 //!   --usb             keyboard and stick on an xHCI controller (USB) instead of virtio
 //!   --nic MODEL       the network card: virtio (default) or igb (Intel 82576)
 //!   --lid open|closed add a test lid device to the ACPI tables (xtask/acpi/lid.asl, via iasl)
@@ -36,6 +40,7 @@
 //!   --smp N, --mem SIZE, --net, --ca-file PATH
 //!   --api-key-file PATH | --api-key-env VAR   pass a Claude API key via fw_cfg (dev only)
 
+mod ab;
 mod bench;
 mod corpus;
 mod enrich;
@@ -79,6 +84,8 @@ fn main() -> ExitCode {
         Some("sim") => sim::main(&args[1..]),
         Some("bench") => bench::main(&args[1..]),
         Some("powercut") => build().and_then(|_| powercut(&args[1..])),
+        Some("disk") => build().and_then(|_| ab::disk_command(&args[1..])),
+        Some("abtest") => build().and_then(|_| ab::abtest(&args[1..])),
         _ => {
             eprintln!("usage: cargo xtask <build|run|test|provenance|sim|bench|powercut> [options]");
             return ExitCode::from(2);
@@ -140,11 +147,15 @@ fn strip_copy(from: &Path, to: &Path) -> Result<(), String> {
 ///   magic "ATRBUNDL", u32 count, then per entry: [u8; 16] name, u32 offset, u32 size;
 ///   payloads follow, each 4 KiB aligned.
 fn make_bundle(target: &Path) -> Result<Vec<u8>, String> {
-    let header = 12 + SERVERS.len() * 24;
+    make_bundle_of(target, SERVERS)
+}
+
+pub fn make_bundle_of(target: &Path, servers: &[&str]) -> Result<Vec<u8>, String> {
+    let header = 12 + servers.len() * 24;
     let mut offset = header.div_ceil(4096) * 4096;
     let mut table = Vec::new();
     let mut payload = Vec::new();
-    for name in SERVERS {
+    for name in servers {
         let path = target.join("x86_64-unknown-none/release").join(name);
         let tmp = target.join(format!("{name}.stripped"));
         strip_copy(&path, &tmp)?;
@@ -161,7 +172,7 @@ fn make_bundle(target: &Path) -> Result<Vec<u8>, String> {
     }
     let mut out = Vec::new();
     out.extend_from_slice(b"ATRBUNDL");
-    out.extend_from_slice(&(SERVERS.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(servers.len() as u32).to_le_bytes());
     out.extend_from_slice(&table);
     out.resize(header.div_ceil(4096) * 4096, 0);
     out.extend_from_slice(&payload);
@@ -232,6 +243,12 @@ struct RunOptions {
     stick_later: bool,
     /// The network card model: virtio-net-pci (default) or igb.
     nic: String,
+    /// Boot from target/system.img (GPT: ESP, A/B slots, the Vault) instead
+    /// of the dev ESP directory and vault.img.
+    system: bool,
+    /// Put a signed system image on the stick as atrium-update.img (a
+    /// version label, or "evil" for one signed with another key).
+    update: Option<String>,
     /// Add a test lid device, "open" or "closed" (an SSDT compiled from xtask/acpi/lid.asl).
     lid: Option<String>,
 }
@@ -257,6 +274,8 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
         stick_later: false,
         nic: "virtio".into(),
         lid: None,
+        system: false,
+        update: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -273,6 +292,8 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
             "--plug-stick" => o.steps.push(Step::Qmp(PLUG_STICK.into())),
             "--unplug-stick" => o.steps.push(Step::Qmp(UNPLUG_STICK.into())),
             "--usb" => o.usb = true,
+            "--system" => o.system = true,
+            "--update-on-stick" => o.update = Some(val()?),
             "--nic" => o.nic = val()?,
             "--lid" => o.lid = Some(val()?),
             "--stick-later" => o.stick_later = true,
@@ -477,9 +498,11 @@ fn run_qemu(o: &RunOptions) -> Result<(), String> {
     cmd.args(["-machine", "q35", "-cpu", "max", "-smp", &o.smp, "-m", &o.mem]);
     cmd.args(["-drive", &format!("if=pflash,format=raw,readonly=on,file={OVMF_CODE}")]);
     cmd.args(["-drive", &format!("if=pflash,format=raw,file={}", vars.display())]);
-    // The ESP is served read-only from target/esp through QEMU's virtual FAT.
-    cmd.args(["-drive", &format!("if=none,id=esp,format=raw,readonly=on,file=fat:{}", esp.display())]);
-    cmd.args(["-device", "virtio-blk-pci,drive=esp,bootindex=1"]);
+    if !o.system {
+        // The ESP is served read-only from target/esp through QEMU's virtual FAT.
+        cmd.args(["-drive", &format!("if=none,id=esp,format=raw,readonly=on,file=fat:{}", esp.display())]);
+        cmd.args(["-device", "virtio-blk-pci,drive=esp,bootindex=1"]);
+    }
     cmd.args(["-serial", &format!("file:{}", serial.display())]);
     cmd.args(["-qmp", &format!("unix:{},server=on,wait=off", qmp.display())]);
     cmd.args(["-vga", "std", "-display", "none", "-no-reboot"]);
@@ -498,23 +521,43 @@ fn run_qemu(o: &RunOptions) -> Result<(), String> {
     } else {
         cmd.args(["-device", "virtio-keyboard-pci,disable-legacy=on"]);
     }
-    // The Vault disk persists across runs (64 MiB raw image).
-    let vault = run_dir.join("vault.img");
-    if o.fresh_vault || !vault.exists() {
+    // The Vault disk persists across runs (64 MiB raw image). With --system,
+    // the system disk (GPT, A/B slots, the Vault partition) takes its place
+    // and is also the boot disk.
+    let vault = if o.system { root().join("target/system.img") } else { run_dir.join("vault.img") };
+    if o.system && !vault.exists() {
+        return Err("no target/system.img: run `cargo xtask disk` first".into());
+    }
+    if !o.system && (o.fresh_vault || !vault.exists()) {
         let f = fs::File::create(&vault).map_err(|e| e.to_string())?;
         f.set_len(64 << 20).map_err(|e| e.to_string())?;
     }
     cmd.args(["-drive", &format!("if=none,id=vault,format=raw,file={}", vault.display())]);
+    let boot = if o.system { ",bootindex=1" } else { "" };
     if o.nvme {
-        cmd.args(["-device", "nvme,drive=vault,serial=atrium-nvme,addr=0x8"]);
+        cmd.args(["-device", &format!("nvme,drive=vault,serial=atrium-nvme,addr=0x8{boot}")]);
     } else {
-        cmd.args(["-device", "virtio-blk-pci,drive=vault,disable-legacy=on,serial=atrium-vault,addr=0x8"]);
+        cmd.args(["-device", &format!("virtio-blk-pci,drive=vault,disable-legacy=on,serial=atrium-vault,addr=0x8{boot}")]);
     }
     if o.media {
         let media = root().join("target/media");
         let n = corpus::build(&media)?;
         let img = stick_image(&media)?;
         println!("  media: {n}-file corpus on a FAT16 stick image {}", img.display());
+        if let Some(version) = &o.update {
+            let update = if version == "evil" {
+                sysimage::image::build(b"not keel", b"not a bundle", "evil", &[0x5A; 32])
+            } else {
+                ab::system_image(version, &[])?
+            };
+            let file = run_dir.join("atrium-update.img");
+            fs::write(&file, &update).map_err(|e| e.to_string())?;
+            let out = Command::new("mcopy").env("MTOOLS_SKIP_CHECK", "1").arg("-i").arg(&img).arg(&file).arg("::/atrium-update.img").output().map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!("mcopy: {}", String::from_utf8_lossy(&out.stderr)));
+            }
+            println!("  media: atrium-update.img ({version}, {} KiB) on the stick", update.len() / 1024);
+        }
         if !o.usb {
             cmd.args(["-drive", &format!("if=none,id=media,format=raw,file={}", img.display())]);
             cmd.args(["-device", "virtio-blk-pci,drive=media,disable-legacy=on,serial=atrium-import,addr=0x9"]);

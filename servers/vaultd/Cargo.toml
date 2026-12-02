@@ -9,6 +9,7 @@ rt = { path = "../../lib/rt" }
 virtio = { path = "../../lib/virtio" }
 vault = { path = "../../lib/vault" }
 nvme = { path = "../../lib/nvme" }
+sysimage = { path = "../../lib/sysimage" }
 shell = { path = "../../lib/shell" }
 
 [[bin]]

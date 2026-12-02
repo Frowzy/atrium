@@ -293,6 +293,10 @@ impl Conductor {
                     Speaker::System,
                     &format!("Drive “{label}” attached: {files} files, {} KiB. Say “import” to bring them into the Vault.", bytes / 1024),
                 );
+                if let Some(size) = r.u64(m::UPDATE) {
+                    println!("conductor: the drive holds an Atrium update ({} KiB)", size / 1024);
+                    self.ui.add(Speaker::System, "It also holds an Atrium update. Say “install update” to install it.");
+                }
                 self.medium = Some((label, files, bytes));
             }
             m::REMOVED => {

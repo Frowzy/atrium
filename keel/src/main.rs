@@ -86,6 +86,15 @@ pub extern "sysv64" fn keel_entry(info: &'static BootInfo) -> ! {
         now.second
     );
 
+    let image = match info.boot_slot {
+        0 | 1 => {
+            let n = info.image_version.iter().position(|b| *b == 0).unwrap_or(32);
+            let v = core::str::from_utf8(&info.image_version[..n]).unwrap_or("?");
+            format!("slot {} ({v}, signed){}", if info.boot_slot == 0 { "A" } else { "B" }, if info.fell_back != 0 { ", after the other slot failed its checks" } else { "" })
+        }
+        _ => String::from("dev files on the ESP (unsigned)"),
+    };
+    kprintln!("system image: {image}");
     let loader_ms = time::tsc_to_us(info.handoff_tsc.saturating_sub(info.loader_start_tsc)) / 1000;
     let keel_ms = time::tsc_to_us(x86::rdtsc().saturating_sub(entry_tsc)) / 1000;
     draw_boot_frame(info, &acpi, now, loader_ms, keel_ms);
@@ -97,8 +106,11 @@ pub extern "sysv64" fn keel_entry(info: &'static BootInfo) -> ! {
             ("sys.display", format!("{}×{}", fb.width, fb.height)),
             ("sys.firmware", info.firmware_vendor().to_string()),
             ("sys.boot", format!("Ignition {loader_ms} ms · Keel {keel_ms} ms")),
+            ("sys.image", image.clone()),
         ],
         power: None,
+        boot_key: info.signing_key,
+        image: image.clone(),
     };
 
     smp::start_aps(&acpi);

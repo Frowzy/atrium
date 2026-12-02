@@ -730,3 +730,24 @@ week, even on a budget. Every number here is an upper bound on Claude's part.
    never to need it.** Every change commits as it happens, so the power
    button only has to say so. The power-cut test from M2.3 is what makes
    that claim checkable.
+
+### After M2.6, part 2: A/B images (Dec 2026)
+**What we learned**
+1. **The whole policy is one pure function, which made it testable before
+   any firmware ran.** Choosing a slot, taking a try, marking bad or good:
+   `Bcb::choose` and friends are tested on the host. Ignition, vaultd and
+   the harness only move sectors around them. The QEMU test (15 boots,
+   seven scenarios) then passed on its first run on both disk types.
+2. **Write the decision before acting on it.** Ignition records the try
+   before it boots the slot, so a hang or a crash costs that slot a try
+   without anyone noticing anything. This is the same idea as the Vault
+   committing before it replies.
+3. **Updates are an external effect like export, and needed the same
+   path.** A verified image is a proposal, the Seal names the version, the
+   chord approves, and only then is anything written. The trust model from
+   M1.3 needed no new idea for this: just one more kind of effect.
+4. **We changed the design where the original plan was harder to test.**
+   §5.1 put the boot counters in a UEFI variable. A raw sector serves the
+   same purpose, can be set up by the test harness, and needs no firmware
+   runtime calls from Keel. It's recorded as a reversal, with its cost:
+   firmware tools can't see it.

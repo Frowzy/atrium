@@ -13,6 +13,7 @@ extern crate alloc;
 pub mod aes;
 pub mod chacha;
 pub mod drbg;
+pub mod ed25519;
 pub mod rsa;
 pub mod sha2;
 pub mod x25519;

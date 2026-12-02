@@ -80,6 +80,12 @@ struct Warden {
     media: Option<Handle>,
     /// A one-off line for the Seal (shown until the next action).
     notice: Option<String>,
+    /// The key system images must be signed with, and what is running.
+    boot_key: Option<[u8; 32]>,
+    image: String,
+    /// A verified update waiting for the chord.
+    update: Option<(Vec<u8>, String)>,
+    power: Option<Handle>,
 }
 
 fn main(mut boot: Bootstrap) {
@@ -101,7 +107,9 @@ fn main(mut boot: Bootstrap) {
             return;
         }
     };
-    let mut w = Warden { vault, desk, glass, conductor, cards: 0, media, notice: None };
+    let boot_key = boot.config("boot.key").and_then(|k| <[u8; 32]>::try_from(k).ok()).filter(|k| *k != [0; 32]);
+    let image = String::from(boot.config_str("boot.image").unwrap_or("?"));
+    let mut w = Warden { vault, desk, glass, conductor, cards: 0, media, notice: None, boot_key, image, update: None, power };
     let sh = w.desk.current();
     let lenses = sh.canvas.iter().filter(|v| v.lens.is_some()).count();
     println!(
@@ -111,6 +119,12 @@ fn main(mut boot: Bootstrap) {
     );
     println!("warden: {lenses} lens{} back on the canvas; Reflex knows {} phrasings", if lenses == 1 { "" } else { "es" }, w.desk.reflex.len());
     w.draw();
+    // The Vault opened, the desk loaded and the Seal drew: this system
+    // image works. On an A/B disk, that confirms its slot.
+    match w.vault.boot_good() {
+        Ok(text) => println!("warden: boot confirmed: {text}"),
+        Err(e) => println!("warden: couldn't confirm the boot: {e}"),
+    }
 
     let mut handles = alloc::vec![conductor];
     if let Some(c) = chord {
@@ -319,6 +333,14 @@ impl Warden {
                 self.draw();
                 ok
             }
+            msg::LOCAL if r.string(msg::TEXT).trim().eq_ignore_ascii_case("install update") => {
+                let (text, ok) = match self.prepare_update() {
+                    Ok(t) => (t, true),
+                    Err(e) => (e, false),
+                };
+                self.draw();
+                Writer::new(msg::RESULT).u32(msg::REQ, req).str(msg::TEXT, &text).str(msg::LINE, if ok { "update pending" } else { "update refused" }).finish()
+            }
             msg::LOCAL => {
                 let text = r.string(msg::TEXT);
                 let learned = matches!(self.desk.reflex.lookup(&text), Some(shell::reflex::Local::Program(_)));
@@ -503,7 +525,66 @@ impl Warden {
     }
 
     /// The consent chord: approve whatever is waiting in the Seal.
+    /// Reads atrium-update.img off the stick and checks it is signed with
+    /// the key Ignition trusts; it then waits in the Seal for the chord.
+    fn prepare_update(&mut self) -> Result<String, String> {
+        use rt::proto::media as m;
+        let key = self.boot_key.ok_or("this machine has no update key")?;
+        let ch = self.media.ok_or("no USB stick is plugged in")?;
+        rt::send(ch, &Writer::new(m::READ_FILE).u32(m::REQ, 77).str(m::PATH, m::UPDATE_FILE).finish(), &[]).map_err(|_| "the stick went away")?;
+        let mut image = Vec::new();
+        loop {
+            let (data, _) = rt::recv(ch).map_err(|_| "the stick went away")?;
+            let Some(r) = Reader::new(&data) else { continue };
+            match r.kind {
+                m::FILE_DATA => image.extend_from_slice(r.get(m::CONTENT).unwrap_or(&[])),
+                m::FILE_END => {
+                    if let Some(e) = r.str(m::ERROR) {
+                        return Err(String::from(e));
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let header = sysimage::image::verify_header(&image, &key).map_err(|e| match e {
+            sysimage::image::Error::BadSignature => String::from("the update isn't signed with this machine's update key; refused"),
+            e => alloc::format!("that isn't a valid Atrium image ({e:?})"),
+        })?;
+        sysimage::image::verify_payload(&header, &image[sysimage::image::HEADER..]).map_err(|_| "the update's contents don't match its signature; refused")?;
+        let version = String::from(header.version_str());
+        println!("warden: update {version} on the stick: signature and hash verified; waiting for the chord");
+        let text = format!("Atrium {version} is on the stick, signed with this machine's update key. Press Ctrl+Alt+Enter to install it: Atrium restarts into it, and if it doesn't come up, {} comes back.", self.image);
+        self.update = Some((image, version));
+        Ok(text)
+    }
+
+    /// The chord approved an update: write it, then restart into it.
+    fn install_update(&mut self, image: Vec<u8>, version: String) {
+        self.send(Writer::new(ui::SET_SEAL).str(ui::TEXT, "Installing an update").str(ui::STATUS, &format!("writing Atrium {version}…")).finish());
+        match self.vault.install(&image) {
+            Ok(text) => {
+                println!("warden: update {version} {text}; restarting");
+                let ev = Writer::new(msg::APPROVED).u32(msg::REQ, 0).str(msg::TEXT, &format!("Atrium {version} {text}. Restarting…")).str(msg::LINE, "update installed").finish();
+                let _ = rt::send(self.conductor, &ev, &[]);
+                self.send(Writer::new(ui::SET_SEAL).str(ui::TEXT, "Restarting").str(ui::STATUS, &format!("into Atrium {version}")).finish());
+                if let Some(p) = self.power {
+                    let _ = rt::send(p, &Writer::new(pmsg::REBOOT).finish(), &[]);
+                }
+            }
+            Err(e) => {
+                println!("warden: update {version} failed to install: {e}");
+                self.notice = Some(format!("the update couldn't be installed: {e}"));
+                self.draw();
+            }
+        }
+    }
+
     fn on_chord(&mut self) {
+        if let Some((image, version)) = self.update.take() {
+            self.install_update(image, version);
+            return;
+        }
         if self.desk.current().pending().is_none() {
             return;
         }
@@ -623,10 +704,11 @@ impl Warden {
         let d = self.desk.current().delegation.clone();
         let grants = format!("Claude may: read the Vault · change up to {} things{}", d.max_objects, if d.delete { "" } else { ", no deletes" });
         let notice = self.notice.take().map(|n| format!("{n} · ")).unwrap_or_default();
-        let status = match self.desk.current().pending() {
-            Some((what, why)) => format!("{notice}approve? {what} ({why}) — Ctrl+Alt+Enter"),
-            None if self.desk.current().tainted => String::from("read external content: changes need approval"),
-            None => String::from("0 tasks"),
+        let status = match (&self.update, self.desk.current().pending()) {
+            (Some((_, v)), _) => format!("{notice}approve? install Atrium {v} (signed; restarts) — Ctrl+Alt+Enter"),
+            (None, Some((what, why))) => format!("{notice}approve? {what} ({why}) — Ctrl+Alt+Enter"),
+            (None, None) if self.desk.current().tainted => String::from("read external content: changes need approval"),
+            (None, None) => String::from("0 tasks"),
         };
         self.send(Writer::new(ui::SET_SEAL).str(ui::TEXT, &grants).str(ui::STATUS, &status).finish());
         let names = self.desk.workstreams(&mut RemoteStore(&mut self.vault));

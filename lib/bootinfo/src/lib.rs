@@ -7,7 +7,7 @@
 
 /// "ATRIUMBI" in little-endian.
 pub const MAGIC: u64 = u64::from_le_bytes(*b"ATRIUMBI");
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Keel is linked here: the top 2 GiB of the address space (kernel code model).
 pub const KERNEL_VIRT_BASE: u64 = 0xFFFF_FFFF_8000_0000;
@@ -127,6 +127,16 @@ pub struct BootInfo {
     pub firmware_vendor: [u8; 64],
     pub firmware_vendor_len: u32,
     pub _pad1: u32,
+    /// Which system image is running: 0 = slot A, 1 = slot B, 2 = unsigned
+    /// dev files from the ESP.
+    pub boot_slot: u32,
+    /// 1 if the other slot was tried first and failed its checks.
+    pub fell_back: u32,
+    /// The image's version label (NUL-padded) and its payload's SHA-256.
+    pub image_version: [u8; 32],
+    pub image_hash: [u8; 32],
+    /// The Ed25519 key system images must be signed with (Ignition's).
+    pub signing_key: [u8; 32],
 }
 
 impl BootInfo {

@@ -234,6 +234,17 @@ pub mod media {
     pub const EXPORT_DONE: u8 = 0x76;
     /// mediad → conductor: the medium was unplugged: SERIAL, LABEL.
     pub const REMOVED: u8 = 0x77;
+    /// Broker → mediad: send a file from the stick: REQ, PATH.
+    pub const READ_FILE: u8 = 0x78;
+    /// mediad → broker: REQ, OFFSET, CONTENT (1 MiB at a time).
+    pub const FILE_DATA: u8 = 0x79;
+    /// mediad → broker: REQ, BYTES | ERROR.
+    pub const FILE_END: u8 = 0x7A;
+    pub const OFFSET: u8 = 13;
+    /// On MEDIUM: the size of an Atrium update on the stick, if there is one.
+    pub const UPDATE: u8 = 14;
+    /// Where an update is looked for on a stick.
+    pub const UPDATE_FILE: &str = "atrium-update.img";
 
     pub const REQ: u8 = 1;
     pub const SERIAL: u8 = 2;
@@ -390,6 +401,12 @@ pub mod vault {
     pub const UNLOCK: u8 = 0x5B;
     /// → OK, FLAG: 0 open, 1 locked (needs its passphrase), 2 new (choose one).
     pub const LOCK_STATE: u8 = 0x5C;
+    /// The running system is up: mark its A/B slot good → OK with TEXT.
+    pub const BOOT_GOOD: u8 = 0x5D;
+    /// Writes a system image into the slot that isn't running and makes it
+    /// next to boot, on trial: FLAG 0 = begin (COUNT = size), 1 = data (ID =
+    /// offset, CONTENT), 2 = end → OK with TEXT. Broker only.
+    pub const INSTALL: u8 = 0x5E;
     // Replies; every reply carries REQ.
     pub const OK: u8 = 0x60; // ID, VERSION (put) | COUNT, CONFLICTS (revert) | stats fields
     pub const OBJECT: u8 = 0x61; // ID, VERSION, TYPE, KEY/VALUE*, CONTENT, ACTOR, CAUSE, TIME, DELETED

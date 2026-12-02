@@ -769,6 +769,12 @@ impl<D: BlockDevice> Vault<D> {
         }
     }
 
+    /// The device underneath (for its owner's other duties, such as the
+    /// boot control block next to the Vault's partition).
+    pub fn device_mut(&mut self) -> &mut D {
+        &mut self.dev
+    }
+
     pub fn into_device(self) -> D {
         self.dev
     }

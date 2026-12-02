@@ -6,6 +6,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod paging;
 mod uefi;
 
@@ -38,6 +40,41 @@ const SEAL: u32 = 0x221E1B;
 const ACCENT: u32 = 0xC4673F;
 
 type BootResult<T> = Result<T, &'static str>;
+
+mod ab;
+
+/// A heap on the firmware's pool, for the few allocations libraries make
+/// before boot services end (verification itself allocates nothing).
+struct PoolAlloc;
+static mut BOOT_SERVICES: *const BootServices = ptr::null();
+
+unsafe impl core::alloc::GlobalAlloc for PoolAlloc {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        let bs = unsafe { BOOT_SERVICES };
+        if bs.is_null() {
+            return ptr::null_mut();
+        }
+        // Over-allocate so the block can be aligned; keep the pool pointer before it.
+        let mut raw: *mut u8 = ptr::null_mut();
+        let size = layout.size() + layout.align() + 8;
+        if is_error(unsafe { ((*bs).allocate_pool)(LOADER_DATA, size, &mut raw) }) {
+            return ptr::null_mut();
+        }
+        let aligned = ((raw as usize + 8).div_ceil(layout.align()) * layout.align()) as *mut u8;
+        unsafe { (aligned as *mut usize).sub(1).write(raw as usize) };
+        aligned
+    }
+    unsafe fn dealloc(&self, p: *mut u8, _: core::alloc::Layout) {
+        let bs = unsafe { BOOT_SERVICES };
+        if !bs.is_null() {
+            let raw = unsafe { (p as *mut usize).sub(1).read() } as *mut u8;
+            unsafe { ((*bs).free_pool)(raw) };
+        }
+    }
+}
+
+#[global_allocator]
+static HEAP: PoolAlloc = PoolAlloc;
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
@@ -83,6 +120,7 @@ unsafe fn console_print(st: *mut SystemTable, msg: &str) {
 unsafe fn boot(image: Handle, st_ptr: *mut SystemTable, start_tsc: u64) -> BootResult<core::convert::Infallible> {
     let st = unsafe { &*st_ptr };
     let bs = unsafe { &*st.boot_services };
+    unsafe { BOOT_SERVICES = st.boot_services };
     unsafe { (bs.set_watchdog_timer)(0, 0, 0, ptr::null()) };
 
     // 1. Graphics first: something warm on screen within ~100 ms.
@@ -95,11 +133,26 @@ unsafe fn boot(image: Handle, st_ptr: *mut SystemTable, start_tsc: u64) -> BootR
         None => log!("no linear framebuffer; continuing headless"),
     }
 
-    // 2. Load Keel from the ESP (the firmware's FAT driver reads it; Atrium
-    //    itself never sees a filesystem).
-    let root = unsafe { open_boot_volume(bs, image)? };
-    let kernel_file = unsafe { read_file(bs, root, &KERNEL_PATH, LOADER_DATA) }
-        .map_err(|_| "cannot read \\atrium\\keel.elf from the boot partition")?;
+    // 2. The system image: from an A/B slot on Atrium's disk (signed), or,
+    //    in dev runs without one, Keel and the bundle as files on the ESP.
+    let (kernel_file, bundle, slot) = match unsafe { ab::find_disk(bs) } {
+        Some(disk) => {
+            let img = unsafe { ab::boot_image(bs, &disk)? };
+            let (k0, kn) = img.header.kernel;
+            let (b0, bn) = img.header.bundle;
+            let kernel = &img.payload[k0 as usize..(k0 + kn) as usize];
+            let bundle = &img.payload[b0 as usize..(b0 + bn) as usize];
+            (kernel, Some(bundle), Some(img))
+        }
+        None => {
+            log!("no A/B system disk; dev boot from unsigned files on the ESP");
+            let root = unsafe { open_boot_volume(bs, image)? };
+            let kernel = unsafe { read_file(bs, root, &KERNEL_PATH, LOADER_DATA) }
+                .map_err(|_| "cannot read \\atrium\\keel.elf from the boot partition")?;
+            let bundle = unsafe { read_file(bs, root, &BUNDLE_PATH, efi_type::BOOT_DATA) }.ok();
+            (kernel, bundle, None)
+        }
+    };
     let elf = elf::Elf::parse(kernel_file).map_err(|_| "keel.elf is not a valid x86-64 ELF executable")?;
     let (span_lo, span_hi) = elf.load_span().ok_or("keel.elf has no loadable segments")?;
     if span_lo < KERNEL_VIRT_BASE || span_lo % PAGE_SIZE != 0 {
@@ -118,13 +171,13 @@ unsafe fn boot(image: Handle, st_ptr: *mut SystemTable, start_tsc: u64) -> BootR
     }
     log!("keel.elf: {} KiB loaded at phys {:#x}, entry {:#x}", kernel_size / 1024, kernel_phys, elf.entry());
 
-    // 3. Optional boot bundle with the user-space servers.
-    let (bundle_phys, bundle_size) = match unsafe { read_file(bs, root, &BUNDLE_PATH, efi_type::BOOT_DATA) } {
-        Ok(b) => {
-            log!("bundle.bin: {} KiB", b.len() / 1024);
+    // 3. The boot bundle with the user-space servers.
+    let (bundle_phys, bundle_size) = match bundle {
+        Some(b) => {
+            log!("bundle: {} KiB", b.len() / 1024);
             (b.as_ptr() as u64, b.len() as u64)
         }
-        Err(_) => (0, 0),
+        None => (0, 0),
     };
 
     // 4. Boot info and boot stack.
@@ -185,6 +238,16 @@ unsafe fn boot(image: Handle, st_ptr: *mut SystemTable, start_tsc: u64) -> BootR
     info.boot_stack_size = BOOT_STACK_PAGES * PAGE_SIZE;
     info.loader_start_tsc = start_tsc;
     info.firmware_vendor_len = unsafe { copy_vendor(st.firmware_vendor, &mut info.firmware_vendor) };
+    info.signing_key = ab::SIGNING_KEY;
+    match &slot {
+        Some(img) => {
+            info.boot_slot = img.slot as u32;
+            info.fell_back = img.fell_back as u32;
+            info.image_version = img.header.version;
+            info.image_hash = img.header.payload_hash;
+        }
+        None => info.boot_slot = 2,
+    }
 
     // 8. Final memory map, then leave boot services. No allocation may happen
     //    between GetMemoryMap and ExitBootServices.

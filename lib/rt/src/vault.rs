@@ -190,6 +190,23 @@ impl VaultClient {
     }
 
     /// 0 open, 1 locked (needs its passphrase), 2 new (choose a passphrase).
+    /// Writes a system image into the slot that isn't running (1 MiB at a
+    /// time); it boots next, on trial.
+    pub fn install(&mut self, image: &[u8]) -> Result<String, String> {
+        self.call(msg::INSTALL, |w| w.u8(msg::FLAG, 0).u64(msg::COUNT, image.len() as u64))?;
+        for (i, chunk) in image.chunks(1 << 20).enumerate() {
+            self.call(msg::INSTALL, |w| w.u8(msg::FLAG, 1).u64(msg::ID, (i << 20) as u64).bytes(msg::CONTENT, chunk))?;
+        }
+        let data = self.call(msg::INSTALL, |w| w.u8(msg::FLAG, 2))?;
+        Ok(Reader::new(&data).map(|r| r.string(msg::TEXT)).unwrap_or_default())
+    }
+
+    /// Marks the running A/B slot good (the system came up).
+    pub fn boot_good(&mut self) -> Result<String, String> {
+        let data = self.call(msg::BOOT_GOOD, |w| w)?;
+        Ok(Reader::new(&data).map(|r| r.string(msg::TEXT)).unwrap_or_default())
+    }
+
     pub fn lock_state(&mut self) -> Result<u8, String> {
         let data = self.call(msg::LOCK_STATE, |w| w)?;
         Ok(Reader::new(&data).unwrap().u8(msg::FLAG).unwrap_or(0))

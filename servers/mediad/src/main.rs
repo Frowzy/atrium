@@ -180,13 +180,16 @@ fn serve(disk: MediaDisk, serial: &str, events: Handle, export: Option<Handle>, 
     let bytes: u64 = files.iter().map(|e| e.size as u64).sum();
     let label = if vol.label.is_empty() || vol.label == "NO NAME" { serial.clone() } else { vol.label.clone() };
     println!("mediad: medium {serial:?} ({:?}, label {label:?}): {} files, {} KiB", vol.fat_type(), files.len(), bytes / 1024);
-    let m = Writer::new(msg::MEDIUM)
+    let update = files.iter().find(|e| e.path.eq_ignore_ascii_case(msg::UPDATE_FILE)).map(|e| e.size as u64);
+    let mut m = Writer::new(msg::MEDIUM)
         .str(msg::SERIAL, &serial)
         .str(msg::LABEL, &label)
         .u64(msg::FILES, files.len() as u64)
-        .u64(msg::BYTES, bytes)
-        .finish();
-    let _ = rt::send(events, &m, &[]);
+        .u64(msg::BYTES, bytes);
+    if let Some(size) = update {
+        m = m.u64(msg::UPDATE, size);
+    }
+    let _ = rt::send(events, &m.finish(), &[]);
 
     let channels: Vec<Handle> = core::iter::once(events).chain(export).chain(usb_events).collect();
     let export_at = export.map(|_| 1);
@@ -218,6 +221,26 @@ fn serve(disk: MediaDisk, serial: &str, events: Handle, export: Option<Handle>, 
                                 match vol.create(&r.string(msg::PATH), r.get(msg::CONTENT).unwrap_or(&[]), stamp(&r.string(msg::MODIFIED))) {
                                     Ok(_) => written += 1,
                                     Err(e) => failed = Some(alloc::format!("{e:?}")),
+                                }
+                            }
+                        }
+                        msg::READ_FILE if Some(which) == export_at => {
+                            // The broker wants an update image off the stick.
+                            let path = r.string(msg::PATH);
+                            let ch = channels[which];
+                            match files.iter().find(|e| e.path.eq_ignore_ascii_case(&path)).map(|e| vol.read(e, 64 << 20)) {
+                                Some(Ok(data)) => {
+                                    for (i, chunk) in data.chunks(1 << 20).enumerate() {
+                                        let w = Writer::new(msg::FILE_DATA).u32(msg::REQ, req).u64(msg::OFFSET, (i << 20) as u64).bytes(msg::CONTENT, chunk);
+                                        let _ = rt::send(ch, &w.finish(), &[]);
+                                    }
+                                    let _ = rt::send(ch, &Writer::new(msg::FILE_END).u32(msg::REQ, req).u64(msg::BYTES, data.len() as u64).finish(), &[]);
+                                }
+                                Some(Err(e)) => {
+                                    let _ = rt::send(ch, &Writer::new(msg::FILE_END).u32(msg::REQ, req).str(msg::ERROR, &alloc::format!("{e:?}")).finish(), &[]);
+                                }
+                                None => {
+                                    let _ = rt::send(ch, &Writer::new(msg::FILE_END).u32(msg::REQ, req).str(msg::ERROR, &alloc::format!("there's no {path} on the stick")).finish(), &[]);
                                 }
                             }
                         }

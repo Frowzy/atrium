@@ -35,6 +35,8 @@ pub const LOADED_IMAGE_PROTOCOL_GUID: Guid =
     Guid { a: 0x5b1b_31a1, b: 0x9562, c: 0x11d2, d: [0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b] };
 pub const SIMPLE_FILE_SYSTEM_PROTOCOL_GUID: Guid =
     Guid { a: 0x0964_e5b22, b: 0x6459, c: 0x11d2, d: [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b] };
+pub const BLOCK_IO_PROTOCOL_GUID: Guid =
+    Guid { a: 0x964e5b21, b: 0x6459, c: 0x11d2, d: [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b] };
 pub const ACPI_20_TABLE_GUID: Guid =
     Guid { a: 0x8868_e871, b: 0xe4f1, c: 0x11d3, d: [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81] };
 pub const ACPI_10_TABLE_GUID: Guid =
@@ -132,7 +134,7 @@ pub struct BootServices {
     pub open_protocol_information: usize,
     // Library services
     pub protocols_per_handle: usize,
-    pub locate_handle_buffer: usize,
+    pub locate_handle_buffer: unsafe extern "efiapi" fn(u32, *const Guid, *mut c_void, *mut usize, *mut *mut Handle) -> Status,
     pub locate_protocol: unsafe extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> Status,
     pub install_multiple_protocol_interfaces: usize,
     pub uninstall_multiple_protocol_interfaces: usize,
@@ -259,4 +261,29 @@ pub const fn ucs2<const N: usize>(s: &str) -> [u16; N] {
         i += 1;
     }
     out
+}
+
+pub const BY_PROTOCOL: u32 = 2;
+
+#[repr(C)]
+pub struct BlockIoMedia {
+    pub media_id: u32,
+    pub removable: u8,
+    pub present: u8,
+    pub logical_partition: u8,
+    pub read_only: u8,
+    pub write_caching: u8,
+    pub block_size: u32,
+    pub io_align: u32,
+    pub last_block: u64,
+}
+
+#[repr(C)]
+pub struct BlockIo {
+    pub revision: u64,
+    pub media: *mut BlockIoMedia,
+    pub reset: usize,
+    pub read_blocks: unsafe extern "efiapi" fn(*mut BlockIo, u32, u64, usize, *mut c_void) -> Status,
+    pub write_blocks: unsafe extern "efiapi" fn(*mut BlockIo, u32, u64, usize, *mut c_void) -> Status,
+    pub flush_blocks: unsafe extern "efiapi" fn(*mut BlockIo) -> Status,
 }

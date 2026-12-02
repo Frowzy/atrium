@@ -2,11 +2,11 @@
 //! with field elements in radix 2^51. Constant time: no secret-dependent
 //! branches or memory accesses.
 
-type Fe = [u64; 5];
+pub(crate) type Fe = [u64; 5];
 
 const MASK51: u64 = (1 << 51) - 1;
 
-fn fe_from_bytes(b: &[u8; 32]) -> Fe {
+pub(crate) fn fe_from_bytes(b: &[u8; 32]) -> Fe {
     let load = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
     [
         load(0) & MASK51,
@@ -17,7 +17,7 @@ fn fe_from_bytes(b: &[u8; 32]) -> Fe {
     ]
 }
 
-fn fe_carry(mut h: Fe) -> Fe {
+pub(crate) fn fe_carry(mut h: Fe) -> Fe {
     for _ in 0..2 {
         let c0 = h[0] >> 51;
         h[0] &= MASK51;
@@ -38,7 +38,7 @@ fn fe_carry(mut h: Fe) -> Fe {
     h
 }
 
-fn fe_to_bytes(h: &Fe) -> [u8; 32] {
+pub(crate) fn fe_to_bytes(h: &Fe) -> [u8; 32] {
     let mut h = fe_carry(*h);
     // Fully reduce: compute h - p and keep it if non-negative.
     let mut q = (h[0] + 19) >> 51;
@@ -73,12 +73,12 @@ fn fe_to_bytes(h: &Fe) -> [u8; 32] {
     out
 }
 
-fn fe_add(a: &Fe, b: &Fe) -> Fe {
+pub(crate) fn fe_add(a: &Fe, b: &Fe) -> Fe {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3], a[4] + b[4]]
 }
 
 /// a - b, with 4p added so limbs never go negative.
-fn fe_sub(a: &Fe, b: &Fe) -> Fe {
+pub(crate) fn fe_sub(a: &Fe, b: &Fe) -> Fe {
     fe_carry([
         (a[0] + 0x1F_FFFF_FFFF_FFB4) - b[0],
         (a[1] + 0x1F_FFFF_FFFF_FFFC) - b[1],
@@ -88,7 +88,7 @@ fn fe_sub(a: &Fe, b: &Fe) -> Fe {
     ])
 }
 
-fn fe_mul(a: &Fe, b: &Fe) -> Fe {
+pub(crate) fn fe_mul(a: &Fe, b: &Fe) -> Fe {
     let m = |x: u64, y: u64| (x as u128) * (y as u128);
     let b1 = b[1] * 19;
     let b2 = b[2] * 19;
@@ -114,7 +114,7 @@ fn reduce_wide(t: [u128; 5]) -> Fe {
     fe_carry(r)
 }
 
-fn fe_sq(a: &Fe) -> Fe {
+pub(crate) fn fe_sq(a: &Fe) -> Fe {
     fe_mul(a, a)
 }
 
@@ -130,7 +130,7 @@ fn fe_mul_small(a: &Fe, k: u64) -> Fe {
 }
 
 /// a^(p-2) = a^-1 (Fermat), via the standard addition chain.
-fn fe_invert(z: &Fe) -> Fe {
+pub(crate) fn fe_invert(z: &Fe) -> Fe {
     let sq_n = |x: &Fe, n: u32| {
         let mut y = *x;
         for _ in 0..n {

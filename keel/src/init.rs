@@ -25,6 +25,9 @@ pub struct SysInfo {
     pub rows: Vec<(&'static str, String)>,
     /// The ACPI thread's channel (power button, lid, switching off), for the broker.
     pub power: Option<Arc<crate::object::ChannelEnd>>,
+    /// The key updates must be signed with, and what is running now.
+    pub boot_key: [u8; 32],
+    pub image: String,
 }
 
 fn find<'a>(bundle: &'a [BundleEntry], name: &str) -> Option<&'a BundleEntry> {
@@ -142,7 +145,8 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
             if disks.len() > 1 || xhci.is_some() {
                 warden.push(("media", export_warden));
             }
-            start_one(&bundle, "warden", warden, vec![]);
+            let wcfg = vec![("boot.key", sys.boot_key.to_vec()), ("boot.image", sys.image.clone().into_bytes())];
+            start_one(&bundle, "warden", warden, wcfg);
             conductor_handles.push(("warden", shell_conductor));
             true
         }
