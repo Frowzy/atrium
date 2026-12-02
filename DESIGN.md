@@ -708,3 +708,25 @@ week, even on a budget. Every number here is an upper bound on Claude's part.
    the device classes the reference mini-PC has: NVMe, xHCI, an Intel
    Ethernet card. What's left between this and the real machine is
    physical: firmware quirks, PHY timing, and the I225's own PHY access.
+
+### After M2.6, part 1: ACPI power (Dec 2026)
+**What we learned**
+1. **AML is the first code Atrium runs that it didn't write.** The
+   interpreter runs firmware's own methods. QEMU's CPU-hotplug handler was
+   the best test we had, because it is real firmware logic and it reached
+   the Notify its authors intended. Host tests with iasl-compiled ASL
+   covered the cases QEMU can't produce (an embedded controller, a lid).
+2. **A kernel thread found a scheduler rule we had only ever obeyed
+   implicitly.** `block()` and `schedule()` need interrupts off. Syscalls
+   enter that way, but our first kernel thread didn't. It was silently
+   "reaped" after its first sleep, with no panic and no trace. The fix was
+   three lines. The lesson: kernel-thread code needs the same preconditions
+   that syscall paths get for free, and they should be asserted, not
+   assumed.
+3. **Holding a channel works as a permission.** Rather than a new syscall,
+   the right to switch off is the channel to the ACPI thread, given only to
+   the broker. It's the same pattern as the Vault channel and the chord.
+4. **Saving on shutdown wasn't needed, because the Vault was designed
+   never to need it.** Every change commits as it happens, so the power
+   button only has to say so. The power-cut test from M2.3 is what makes
+   that claim checkable.

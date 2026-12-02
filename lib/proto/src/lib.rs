@@ -124,6 +124,8 @@ pub mod ui {
     pub const SET_STATUS: u8 = 0x19;
     /// The workstreams: TEXT per name, INDEX = the active one.
     pub const SET_WORKSTREAMS: u8 = 0x1A;
+    /// Broker only: FLAG 1 = screen off (the lid is closed), 0 = back on.
+    pub const BLANK: u8 = 0x1B;
 
     pub const TEXT: u8 = 1;
     pub const CURSOR: u8 = 2;
@@ -246,6 +248,24 @@ pub mod media {
     pub const CONTENT: u8 = 11;
     /// "YYYY-MM-DDTHH:MM:SS"
     pub const MODIFIED: u8 = 12;
+}
+
+/// Keel's ACPI thread ↔ the broker: power events, and switching off.
+/// The channel itself is the permission: only the broker holds it.
+pub mod power {
+    /// Keel → broker: the power button was pressed.
+    pub const BUTTON: u8 = 0xC0;
+    /// Keel → broker: the lid moved: FLAG 1 open, 0 closed.
+    pub const LID: u8 = 0xC1;
+    /// Keel → broker, once at start: what was found: TEXT.
+    pub const READY: u8 = 0xC2;
+    /// Broker → Keel: switch off (ACPI S5).
+    pub const OFF: u8 = 0xC8;
+    /// Broker → Keel: restart.
+    pub const REBOOT: u8 = 0xC9;
+
+    pub const FLAG: u8 = 1;
+    pub const TEXT: u8 = 2;
 }
 
 /// usbd → mediad: USB mass storage. Events on one channel (ATTACHED,

@@ -307,6 +307,9 @@ extern "C" fn keel_finish_switch() {
 /// Blocks the current thread until [`wake`] (returns at once if a wake is
 /// already pending). Interrupts must be disabled.
 pub fn block() {
+    // Entering the scheduler with interrupts on lets a timer tick re-enter
+    // it and lose this thread (a kernel thread did, silently, in M2.6).
+    assert!(!x86::interrupts_enabled(), "block() called with interrupts enabled");
     let t = current();
     {
         let mut i = t.inner.lock();

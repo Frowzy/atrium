@@ -23,6 +23,8 @@ use bootinfo::{BootInfo, pixel_format};
 /// Facts about the machine shown on the conductor's Keel card.
 pub struct SysInfo {
     pub rows: Vec<(&'static str, String)>,
+    /// The ACPI thread's channel (power button, lid, switching off), for the broker.
+    pub power: Option<Arc<crate::object::ChannelEnd>>,
 }
 
 fn find<'a>(bundle: &'a [BundleEntry], name: &str) -> Option<&'a BundleEntry> {
@@ -132,6 +134,9 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
             // The broker is the only holder of the Vault channel the shell
             // uses; the conductor gets a channel to the broker instead.
             let mut warden = vec![("vault", vault_warden), ("seal", seal_warden), ("chord", chord_warden), ("shell", shell_warden)];
+            if let Some(p) = sys.power.clone() {
+                warden.push(("power", Handle::new(Object::Channel(p), rights::ALL)));
+            }
             // Exports to the stick are external effects: only the broker,
             // after the Seal, can ask mediad for them.
             if disks.len() > 1 || xhci.is_some() {

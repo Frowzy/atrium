@@ -19,12 +19,14 @@
 //!   --keys TEXT       type TEXT without pressing Enter
 //!   --after TEXT      wait for TEXT after typing (repeatable)
 //!   --cut MS          wait MS milliseconds, then kill QEMU outright (a crash); ends the run
+//!   --expect-exit     wait for QEMU to exit by itself (the guest switched off); ends the run
 //!   --interactive     keep running until QEMU exits (no expectations)
 //!   --mock            serve a local mock of the Messages API and point Atrium at it
 //!   --fresh-vault     start with an empty Vault disk (it persists across runs otherwise)
 //!   --nvme            the Vault disk is an NVMe controller (else virtio-blk)
 //!   --usb             keyboard and stick on an xHCI controller (USB) instead of virtio
 //!   --nic MODEL       the network card: virtio (default) or igb (Intel 82576)
+//!   --lid open|closed add a test lid device to the ACPI tables (xtask/acpi/lid.asl, via iasl)
 //!   --stick-later     with --usb --media: the stick isn't plugged in at boot
 //!   --plug-stick, --unplug-stick, --qmp JSON
 //!                     steps: hot-plug the USB stick, or send any QMP command
@@ -206,6 +208,8 @@ enum Step {
     Cut(u64),
     /// A raw QMP command (e.g. device_add to plug in a USB stick).
     Qmp(String),
+    /// Wait for QEMU to exit by itself (the guest switched off). Ends the run.
+    Exit,
 }
 
 struct RunOptions {
@@ -228,6 +232,8 @@ struct RunOptions {
     stick_later: bool,
     /// The network card model: virtio-net-pci (default) or igb.
     nic: String,
+    /// Add a test lid device, "open" or "closed" (an SSDT compiled from xtask/acpi/lid.asl).
+    lid: Option<String>,
 }
 
 const PLUG_STICK: &str = r#"{"execute":"device_add","arguments":{"driver":"usb-storage","bus":"xhci.0","drive":"media","id":"stick","serial":"atrium-usb"}}"#;
@@ -250,6 +256,7 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
         usb: false,
         stick_later: false,
         nic: "virtio".into(),
+        lid: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -262,10 +269,12 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
             "--keys" => o.steps.push(Step::Keys(val()?)),
             "--cut" => o.steps.push(Step::Cut(val()?.parse().map_err(|_| "--cut needs milliseconds")?)),
             "--qmp" => o.steps.push(Step::Qmp(val()?)),
+            "--expect-exit" => o.steps.push(Step::Exit),
             "--plug-stick" => o.steps.push(Step::Qmp(PLUG_STICK.into())),
             "--unplug-stick" => o.steps.push(Step::Qmp(UNPLUG_STICK.into())),
             "--usb" => o.usb = true,
             "--nic" => o.nic = val()?,
+            "--lid" => o.lid = Some(val()?),
             "--stick-later" => o.stick_later = true,
             "--mock" => o.mock = true,
             "--fresh-vault" => o.fresh_vault = true,
@@ -517,6 +526,19 @@ fn run_qemu(o: &RunOptions) -> Result<(), String> {
             cmd.args(["-device", "usb-storage,bus=xhci.0,drive=media,id=stick,serial=atrium-usb"]);
         }
     }
+    if let Some(state) = &o.lid {
+        // iasl is a dev tool, like mkfs.fat: it compiles our test table.
+        let out = run_dir.join("lid");
+        let mut iasl = Command::new("iasl");
+        if state == "closed" {
+            iasl.args(["-D", "CLOSED"]);
+        }
+        let status = iasl.arg("-p").arg(&out).arg(root().join("xtask/acpi/lid.asl")).stdout(Stdio::null()).status().map_err(|e| format!("iasl: {e}"))?;
+        if !status.success() {
+            return Err("iasl couldn't compile xtask/acpi/lid.asl".into());
+        }
+        cmd.args(["-acpitable", &format!("file={}", out.with_extension("aml").display())]);
+    }
     for (name, path) in &o.fw_cfg {
         cmd.args(["-fw_cfg", &format!("name={name},file={}", path.display())]);
     }
@@ -566,8 +588,11 @@ fn supervise(child: &mut Child, o: &RunOptions, serial: &Path, qmp: &Path, start
             }
             return Err(format!("boot failed: saw {m:?}"));
         }
-        if let Ok(Some(status)) = child.try_wait() {
-            return if o.interactive { Ok(()) } else { Err(format!("qemu exited early ({status})")) };
+        // Checked again after the steps, so log lines printed just before
+        // QEMU went away still count.
+        let exited = child.try_wait().ok().flatten();
+        if o.interactive && exited.is_some() {
+            return Ok(());
         }
         if !o.interactive {
             // Run the steps in order: wait for each expectation (searching only
@@ -608,6 +633,7 @@ fn supervise(child: &mut Child, o: &RunOptions, serial: &Path, qmp: &Path, start
                         println!("  ✂ cut the power after {ms} ms ({:.2}s)", start.elapsed().as_secs_f64());
                         return Ok(());
                     }
+                    Step::Exit => break, // checked above, once QEMU has gone
                     Step::Qmp(cmd) => {
                         let q = connect_qmp(&mut qmp_conn, qmp)?;
                         q.command(cmd)?;
@@ -621,6 +647,13 @@ fn supervise(child: &mut Child, o: &RunOptions, serial: &Path, qmp: &Path, start
                         phase += 1;
                     }
                 }
+            }
+            if let Some(status) = exited {
+                if matches!(o.steps.get(phase), Some(Step::Exit)) {
+                    println!("  ⏻ QEMU exited by itself ({status}) after {:.2}s", start.elapsed().as_secs_f64());
+                    return Ok(());
+                }
+                return Err(format!("qemu exited early ({status})"));
             }
             if phase == o.steps.len() {
                 if let Some(path) = &o.screenshot {

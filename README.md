@@ -122,6 +122,7 @@ The spikes in docs/spikes/ explain what that means.
 | 3. NVMe | A minimal NVMe driver (`lib/nvme`: one polled queue pair, PRP lists) holds the Vault when the machine has an NVMe drive. In QEMU's NVMe model the whole benchmark matches the simulator (`cargo xtask bench --qemu --nvme`), and encryption works unchanged. `cargo xtask powercut --nvme` kills QEMU partway through imports: every time, the Vault reopened with exactly what was committed before the cut and took new writes |
 | 4. USB | An xHCI driver (`usbd`, with host-tested `lib/usb`) runs USB keyboards and sticks, with hot-plug. Keys go through inputd like any keyboard. Blocks go to mediad, which still parses FAT in its own process. The benchmark typed entirely on a USB keyboard matches the simulator, 87 of 87, and the export lands on the USB stick (`cargo xtask bench --qemu --usb`). Keyboards plugged in after startup can type but can't approve |
 | 5. Network card | An Intel igb-family driver (`lib/igb`: the 82576 in QEMU, plus the I210 and I225/I226) sits under netd's TCP/IP stack. With no virtio device on the main path (Intel card, USB keyboard and stick, Vault on NVMe), the benchmark matches the simulator, 87 of 87 (`cargo xtask bench --qemu --usb --nvme --nic igb`) |
+| 6a. Power | Our own AML interpreter (`lib/aml`), tested against iasl-compiled tables and QEMU's own firmware code, runs in a Keel thread. The power button shuts down cleanly (S5) with everything already in the Vault. Closing the lid turns the screen off (`cargo xtask run --lid closed`) |
 
 ## Known limits (M0)
 

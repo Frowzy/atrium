@@ -26,6 +26,24 @@ pub struct Ecam {
     pub end_bus: u8,
 }
 
+/// The FADT's power-management registers (ACPI 6.5 §5.2.9), as I/O ports.
+#[derive(Debug, Default, Clone)]
+pub struct Fadt {
+    pub sci_int: u16,
+    pub smi_cmd: u32,
+    pub acpi_enable: u8,
+    pub pm1a_evt: u32,
+    pub pm1b_evt: u32,
+    pub pm1a_cnt: u32,
+    pub pm1b_cnt: u32,
+    pub pm1_evt_len: u8,
+    pub gpe0: u32,
+    pub gpe0_len: u8,
+    pub flags: u32,
+    /// RESET_REG: (address space, address) and the value to write.
+    pub reset: Option<(u8, u64, u8)>,
+}
+
 #[derive(Debug, Default)]
 pub struct Acpi {
     pub revision: u8,
@@ -37,6 +55,10 @@ pub struct Acpi {
     pub pm_timer_port: Option<u16>,
     pub century_register: u8,
     pub tables: Vec<[u8; 4]>,
+    pub fadt: Option<Fadt>,
+    /// Copies of the DSDT and SSDTs (firmware memory isn't mapped later).
+    pub dsdt: Vec<u8>,
+    pub ssdts: Vec<Vec<u8>>,
 }
 
 impl Acpi {
@@ -117,6 +139,7 @@ pub fn parse(rsdp_phys: u64) -> Result<Acpi, &'static str> {
             b"APIC" => parse_madt(t, &mut acpi),
             b"MCFG" => parse_mcfg(t, &mut acpi),
             b"FACP" => parse_fadt(t, &mut acpi),
+            b"SSDT" => acpi.ssdts.push(t.to_vec()),
             _ => {}
         }
     }
@@ -180,4 +203,33 @@ fn parse_fadt(t: &[u8], acpi: &mut Acpi) {
     if t.len() > 108 {
         acpi.century_register = t[108];
     }
+    if t.len() < 116 {
+        return;
+    }
+    let mut f = Fadt {
+        sci_int: u16_at(t, 46),
+        smi_cmd: u32_at(t, 48),
+        acpi_enable: t[52],
+        pm1a_evt: u32_at(t, 56),
+        pm1b_evt: u32_at(t, 60),
+        pm1a_cnt: u32_at(t, 64),
+        pm1b_cnt: u32_at(t, 68),
+        pm1_evt_len: t[88],
+        gpe0: u32_at(t, 80),
+        gpe0_len: t[92],
+        flags: u32_at(t, 112),
+        reset: None,
+    };
+    // RESET_REG (a Generic Address Structure) if the firmware supports it.
+    if t.len() >= 129 && f.flags & (1 << 10) != 0 {
+        f.reset = Some((t[116], u64_at(t, 120), t[128]));
+    }
+    let mut dsdt = u32_at(t, 40) as u64;
+    if t.len() >= 148 && u64_at(t, 140) != 0 {
+        dsdt = u64_at(t, 140);
+    }
+    if let Some(d) = table(dsdt) {
+        acpi.dsdt = d.to_vec();
+    }
+    acpi.fadt = Some(f);
 }

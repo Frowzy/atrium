@@ -72,7 +72,14 @@ fn main(mut boot: Bootstrap) {
 
     let mut frames = 0u64;
     let mut dirty = true;
+    let mut blank = false;
     loop {
+        if dirty && blank {
+            // The lid is closed: one black frame, then nothing until it opens.
+            screen.back.fill(0);
+            screen.present();
+            dirty = false;
+        }
         if dirty {
             model.clock = clock();
             let t0 = rt::now_us();
@@ -103,7 +110,12 @@ fn main(mut boot: Bootstrap) {
             loop {
                 match rt::try_recv(*ch) {
                     Ok((data, _)) => {
-                        apply(&mut model, &data, i == 1);
+                        if i == 1 && Reader::new(&data).is_some_and(|r| r.kind == msg::BLANK) {
+                            blank = Reader::new(&data).and_then(|r| r.u8(msg::FLAG)).unwrap_or(0) != 0;
+                            println!("glass: screen {}", if blank { "off" } else { "on" });
+                        } else {
+                            apply(&mut model, &data, i == 1);
+                        }
                         dirty = true;
                     }
                     Err(Error::ShouldWait) => break,

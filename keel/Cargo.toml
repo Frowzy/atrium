@@ -12,6 +12,7 @@ proto = { path = "../lib/proto" }
 elf = { path = "../lib/elf" }
 gfx = { path = "../lib/gfx" }
 ui = { path = "../lib/ui" }
+aml = { path = "../lib/aml" }
 
 [[bin]]
 name = "keel"

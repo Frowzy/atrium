@@ -20,6 +20,7 @@ mod log;
 mod mem;
 mod object;
 mod pci;
+mod power;
 mod process;
 mod random;
 mod sched;
@@ -97,6 +98,7 @@ pub extern "sysv64" fn keel_entry(info: &'static BootInfo) -> ! {
             ("sys.firmware", info.firmware_vendor().to_string()),
             ("sys.boot", format!("Ignition {loader_ms} ms · Keel {keel_ms} ms")),
         ],
+        power: None,
     };
 
     smp::start_aps(&acpi);
@@ -117,6 +119,8 @@ pub extern "sysv64" fn keel_entry(info: &'static BootInfo) -> ! {
             if d.msix.is_some() { " (MSI-X)" } else { "" }
         );
     }
+    let mut sys = sys;
+    sys.power = power::start(&acpi);
     init::start(info, &devices, sys);
     unsafe { x86::cli() };
     sched::idle_loop()

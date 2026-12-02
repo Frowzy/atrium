@@ -19,7 +19,7 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use rt::proto::{Reader, Writer, input, ui, warden as msg};
+use rt::proto::{Reader, Writer, input, power as pmsg, ui, warden as msg};
 use rt::vault::{QuerySpec, VaultClient};
 use rt::{Bootstrap, Error, Handle, println};
 use shell::broker::Entry;
@@ -88,6 +88,8 @@ fn main(mut boot: Bootstrap) {
     let conductor = boot.take("shell").expect("no shell channel");
     let chord = boot.take("chord");
     let media = boot.take("media");
+    // Keel's ACPI thread: the power button and the lid; asking to switch off.
+    let power = boot.take("power");
     let mut vault = vault;
     if !unlock(&mut vault, glass, chord) {
         return;
@@ -114,6 +116,10 @@ fn main(mut boot: Bootstrap) {
     if let Some(c) = chord {
         handles.push(c);
     }
+    let power_at = power.map(|p| {
+        handles.push(p);
+        handles.len() - 1
+    });
     loop {
         let which = match rt::wait(&handles, None) {
             Ok(i) => i,
@@ -125,7 +131,9 @@ fn main(mut boot: Bootstrap) {
         loop {
             match rt::try_recv(handles[which]) {
                 Ok((data, _)) => {
-                    if which == 0 {
+                    if Some(which) == power_at {
+                        w.on_power(&data, handles[which]);
+                    } else if which == 0 {
                         let reply = w.request(&data);
                         let _ = rt::send(conductor, &reply, &[]);
                     } else if Reader::new(&data).is_some_and(|r| r.kind == input::CHORD) {
@@ -514,6 +522,29 @@ impl Warden {
             .finish();
         let _ = rt::send(self.conductor, &ev, &[]);
         self.draw();
+    }
+
+    /// The power button switches off: every change is already committed
+    /// in the Vault, so there's nothing to save, only to say so.
+    fn on_power(&mut self, data: &[u8], power: Handle) {
+        let Some(r) = Reader::new(data) else { return };
+        match r.kind {
+            pmsg::READY => println!("warden: power: {}", r.string(pmsg::TEXT)),
+            pmsg::BUTTON => {
+                println!("warden: power button: shutting down (the Vault is up to date)");
+                self.send(Writer::new(ui::SET_SEAL).str(ui::TEXT, "Shutting down").str(ui::STATUS, "everything is saved in the Vault").finish());
+                let _ = rt::send(power, &Writer::new(pmsg::OFF).finish(), &[]);
+            }
+            pmsg::LID => {
+                let open = r.u8(pmsg::FLAG).unwrap_or(1) != 0;
+                println!("warden: lid {}: screen {}", if open { "open" } else { "closed" }, if open { "on" } else { "off" });
+                self.send(Writer::new(ui::BLANK).u8(ui::FLAG, !open as u8).finish());
+                if open {
+                    self.draw();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn send(&self, data: Vec<u8>) {
