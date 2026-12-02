@@ -214,8 +214,17 @@ impl VaultClient {
 
     /// Unlocks (or creates) the encrypted vault. The passphrase is wiped from
     /// this buffer by the caller; it is never logged.
-    pub fn unlock(&mut self, passphrase: &[u8]) -> Result<(), String> {
-        self.call(msg::UNLOCK, |w| w.bytes(msg::TEXT, passphrase)).map(|_| ())
+    /// A Vault sealed to the TPM whose startup changed: open it with the
+    /// recovery key and seal it again under a new passphrase.
+    pub fn recover(&mut self, recovery: &[u8], passphrase: &[u8]) -> Result<(), String> {
+        self.call(msg::RECOVER, |w| w.bytes(msg::TEXT, recovery).bytes(msg::VALUE, passphrase)).map(|_| ())
+    }
+
+    /// Unlocks (or creates) an encrypted Vault. A new Vault sealed to the
+    /// TPM returns its recovery key, to show the person once.
+    pub fn unlock(&mut self, passphrase: &[u8]) -> Result<String, String> {
+        let data = self.call(msg::UNLOCK, |w| w.bytes(msg::TEXT, passphrase))?;
+        Ok(Reader::new(&data).map(|r| r.string(msg::TEXT)).unwrap_or_default())
     }
 
     /// What `cause` did to each object (shell::wire diff encodings).

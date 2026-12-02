@@ -29,6 +29,10 @@ const SUPER_MAGIC: &[u8; 8] = b"ATRVAULT";
 const RECORD_MAGIC: &[u8; 4] = b"VREC";
 const FORMAT_VERSION: u32 = 3;
 const FLAG_ENCRYPTED: u32 = 1;
+/// Encrypted with a key the caller supplies (vaultd: a master key it keeps
+/// wrapped, e.g. under the passphrase and a TPM-sealed secret), with an
+/// opaque key area in sectors 1..LOG_START for the caller's key slots.
+const FLAG_KEYED: u32 = 2;
 /// Superblock bytes covered by its checksum.
 const SB_LEN: usize = 68;
 const NONCE: usize = 12;
@@ -271,7 +275,8 @@ impl<D: BlockDevice> Vault<D> {
         sb[0..8].copy_from_slice(SUPER_MAGIC);
         sb[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
         if let Some((salt, iters, check)) = crypt {
-            sb[12..16].copy_from_slice(&FLAG_ENCRYPTED.to_le_bytes());
+            let flags = if iters == 0 { FLAG_ENCRYPTED | FLAG_KEYED } else { FLAG_ENCRYPTED };
+            sb[12..16].copy_from_slice(&flags.to_le_bytes());
             sb[32..48].copy_from_slice(&salt);
             sb[48..52].copy_from_slice(&iters.to_le_bytes());
             sb[52..68].copy_from_slice(&check);
@@ -289,6 +294,63 @@ impl<D: BlockDevice> Vault<D> {
         let key = crypto::pbkdf2_sha256(passphrase, salt, iters);
         let check = crypto::hmac(crypto::HashAlg::Sha256, &key, &[b"atrium vault key check"]);
         (crypto::aes::AesGcm::new(&key).unwrap(), check[..16].try_into().unwrap())
+    }
+
+    fn key_check(key: &[u8; 32]) -> [u8; 16] {
+        crypto::hmac(crypto::HashAlg::Sha256, key, &[b"atrium vault key check"])[..16].try_into().unwrap()
+    }
+
+    /// Formats a vault encrypted with `key`, keeping `key_area` (at most
+    /// 3.5 KiB) for the caller.
+    pub fn format_keyed(mut dev: D, seed: u64, now: u64, key: &[u8; 32], key_area: &[u8]) -> Result<Self, Error> {
+        let epoch = seed | 1;
+        Self::write_key_area(&mut dev, key_area)?;
+        Self::write_superblock(&mut dev, epoch, now, Some(([0; 16], 0, Self::key_check(key))))?;
+        Ok(Self::empty(dev, epoch, seed ^ 0x9E37_79B9_7F4A_7C15, Some(crypto::aes::AesGcm::new(key).unwrap())))
+    }
+
+    fn write_key_area(dev: &mut D, area: &[u8]) -> Result<(), Error> {
+        let max = (LOG_START as usize - 1) * SECTOR;
+        if area.len() + 4 > max {
+            return Err(Error::TooLarge);
+        }
+        let mut buf = alloc::vec![0u8; max];
+        buf[..4].copy_from_slice(&(area.len() as u32).to_le_bytes());
+        buf[4..4 + area.len()].copy_from_slice(area);
+        dev.write(1, &buf)?;
+        dev.flush()
+    }
+
+    /// The key area of a keyed vault (None for other kinds).
+    pub fn key_area(dev: &mut D) -> Result<Option<alloc::vec::Vec<u8>>, Error> {
+        let Some(sb) = Self::read_superblock(dev)? else { return Ok(None) };
+        if u32::from_le_bytes(sb[12..16].try_into().unwrap()) & FLAG_KEYED == 0 {
+            return Ok(None);
+        }
+        let mut buf = alloc::vec![0u8; (LOG_START as usize - 1) * SECTOR];
+        dev.read(1, &mut buf)?;
+        let n = (u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize).min(buf.len() - 4);
+        Ok(Some(buf[4..4 + n].to_vec()))
+    }
+
+    /// Replaces the key area (re-wrapped keys) of an open keyed vault.
+    pub fn set_key_area(&mut self, area: &[u8]) -> Result<(), Error> {
+        Self::write_key_area(&mut self.dev, area)
+    }
+
+    /// Opens a keyed vault with its key.
+    pub fn open_keyed(mut dev: D, seed: u64, key: &[u8; 32]) -> Result<Self, Error> {
+        let sb = Self::read_superblock(&mut dev)?.ok_or(Error::NotFormatted)?;
+        if u32::from_le_bytes(sb[12..16].try_into().unwrap()) & FLAG_KEYED == 0 {
+            return Err(Error::Locked);
+        }
+        if !crypto::ct_eq(&Self::key_check(key), &sb[52..68]) {
+            return Err(Error::WrongKey);
+        }
+        let epoch = u64::from_le_bytes(sb[16..24].try_into().unwrap());
+        let mut v = Self::empty(dev, epoch, seed | 1, Some(crypto::aes::AesGcm::new(key).unwrap()));
+        v.replay()?;
+        Ok(v)
     }
 
     /// Writes a fresh superblock (a new epoch invalidates any old log).

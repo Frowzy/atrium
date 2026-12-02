@@ -59,6 +59,8 @@ pub struct Acpi {
     /// Copies of the DSDT and SSDTs (firmware memory isn't mapped later).
     pub dsdt: Vec<u8>,
     pub ssdts: Vec<Vec<u8>>,
+    /// A TPM 2.0 with the CRB interface: its control area's address.
+    pub tpm_crb: Option<u64>,
 }
 
 impl Acpi {
@@ -140,6 +142,8 @@ pub fn parse(rsdp_phys: u64) -> Result<Acpi, &'static str> {
             b"MCFG" => parse_mcfg(t, &mut acpi),
             b"FACP" => parse_fadt(t, &mut acpi),
             b"SSDT" => acpi.ssdts.push(t.to_vec()),
+            // TCG ACPI spec: control area at 40, start method at 48 (7 = CRB).
+            b"TPM2" if t.len() >= 52 && u32_at(t, 48) == 7 => acpi.tpm_crb = Some(u64_at(t, 40)),
             _ => {}
         }
     }

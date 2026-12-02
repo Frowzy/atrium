@@ -28,6 +28,8 @@ pub struct SysInfo {
     /// The key updates must be signed with, and what is running now.
     pub boot_key: [u8; 32],
     pub image: String,
+    /// The TPM's CRB page, for vaultd (which seals the Vault's key to it).
+    pub tpm: Option<u64>,
 }
 
 fn find<'a>(bundle: &'a [BundleEntry], name: &str) -> Option<&'a BundleEntry> {
@@ -133,7 +135,19 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
             if crate::fwcfg::file("opt/atrium/encrypt").is_some() {
                 vcfg.push(("vault.encrypt", b"1".to_vec()));
             }
-            start_one(&bundle, "vaultd", vec![("device", dev), ("client0", vault_server), ("client1", vault_server_media)], vcfg);
+            // Dev only: print a new Vault's recovery key to the log, for tests.
+            if crate::fwcfg::file("opt/atrium/show-recovery").is_some() {
+                vcfg.push(("vault.show-recovery", b"1".to_vec()));
+            }
+            let mut vh = vec![("device", dev), ("client0", vault_server), ("client1", vault_server_media)];
+            if let Some(ctrl) = sys.tpm {
+                let page = ctrl & !0xFFF;
+                let mem = MemoryObject::device(page, 0x1000, Cache::Uncached);
+                vh.push(("tpm", Handle::new(Object::Memory(mem), rights::READ | rights::WRITE | rights::MAP)));
+                vcfg.push(("tpm.phys", alloc::format!("{page:x}").into_bytes()));
+                kprintln!("TPM 2.0 (CRB) at {page:#x}: for vaultd");
+            }
+            start_one(&bundle, "vaultd", vh, vcfg);
             // The broker is the only holder of the Vault channel the shell
             // uses; the conductor gets a channel to the broker instead.
             let mut warden = vec![("vault", vault_warden), ("seal", seal_warden), ("chord", chord_warden), ("shell", shell_warden)];

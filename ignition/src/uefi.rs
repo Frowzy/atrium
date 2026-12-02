@@ -37,6 +37,8 @@ pub const SIMPLE_FILE_SYSTEM_PROTOCOL_GUID: Guid =
     Guid { a: 0x0964_e5b22, b: 0x6459, c: 0x11d2, d: [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b] };
 pub const BLOCK_IO_PROTOCOL_GUID: Guid =
     Guid { a: 0x964e5b21, b: 0x6459, c: 0x11d2, d: [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b] };
+pub const TCG2_PROTOCOL_GUID: Guid =
+    Guid { a: 0x607f766c, b: 0x7455, c: 0x42be, d: [0x93, 0x0b, 0xe4, 0xd7, 0x6d, 0xb2, 0x72, 0x0f] };
 pub const ACPI_20_TABLE_GUID: Guid =
     Guid { a: 0x8868_e871, b: 0xe4f1, c: 0x11d3, d: [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81] };
 pub const ACPI_10_TABLE_GUID: Guid =
@@ -286,4 +288,13 @@ pub struct BlockIo {
     pub read_blocks: unsafe extern "efiapi" fn(*mut BlockIo, u32, u64, usize, *mut c_void) -> Status,
     pub write_blocks: unsafe extern "efiapi" fn(*mut BlockIo, u32, u64, usize, *mut c_void) -> Status,
     pub flush_blocks: unsafe extern "efiapi" fn(*mut BlockIo) -> Status,
+}
+
+/// EFI_TCG2_PROTOCOL (TCG EFI Protocol Specification for TPM 2.0).
+#[repr(C)]
+pub struct Tcg2 {
+    pub get_capability: usize,
+    pub get_event_log: usize,
+    pub hash_log_extend_event: unsafe extern "efiapi" fn(*mut Tcg2, u64, u64, u64, *const u8) -> Status,
+    pub submit_command: usize,
 }

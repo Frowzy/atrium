@@ -751,3 +751,33 @@ week, even on a budget. Every number here is an upper bound on Claude's part.
    same purpose, can be set up by the test harness, and needs no firmware
    runtime calls from Keel. It's recorded as a reversal, with its cost:
    firmware tools can't see it.
+
+### After M2.6, part 3: the TPM — and M2 as a whole (Dec 2026)
+**What we learned**
+1. **Seal to the boot loader, not the kernel, when the boot loader checks
+   the kernel.** Sealing to PCR 9 (the image) would need a re-seal on every
+   update. Sealing to PCR 4 (Ignition) instead keeps the chain: the TPM
+   vouches for Ignition, Ignition vouches for the signed image, and A/B
+   updates need nothing from the TPM.
+2. **Let the TPM count the guesses.** We made the passphrase the sealed
+   object's authorization value instead of only mixing it into a key, so
+   the TPM's dictionary-attack protection applies. A stolen disk gives an
+   attacker nothing to brute-force offline.
+3. **A security mechanism found the bug.** The lockout after a few test
+   reboots was the TPM working as designed: a reset without an orderly
+   shutdown counts as a guess. The fix (TPM2_Shutdown as soon as the Vault
+   is open) also documents when Atrium is done with the TPM.
+4. **Host oracles first, again.** `tpmcheck` against swtpm over TCP
+   matched the policy digest to the spec's formula before any QEMU run.
+   The QEMU test then failed only on the lockout above.
+5. **M2's pattern:**
+   - Every driver and protocol had an independent implementation to test
+     against: QEMU's devices, mtools and fsck, iasl, swtpm, the RFC 8032
+     vectors.
+   - Every part that doesn't touch hardware had host tests first: lib/usb,
+     lib/aml, lib/sysimage, lib/tpm and the descriptor formats.
+   - Six of the checkpoints worked on their first boot. The fixes that were
+     needed were all things the spec states but a reader skips: PHY
+     autonegotiation, interrupts off in the scheduler, the TPM's orderly
+     shutdown.
+   - What none of that replaces is real hardware.

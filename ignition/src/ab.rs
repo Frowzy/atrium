@@ -109,6 +109,31 @@ unsafe fn load_slot(bs: &BootServices, disk: &Disk, slot: u8) -> Result<(Header,
     Ok((header, payload))
 }
 
+/// Measured boot: extends PCR 9 with what was verified (the payload's
+/// hash, the version and the signing key's id), through the firmware's
+/// TCG2 protocol so it is in the event log too. No TPM, no measurement.
+pub unsafe fn measure(bs: &BootServices, h: &Header) -> bool {
+    let mut tcg: *mut c_void = ptr::null_mut();
+    if is_error(unsafe { (bs.locate_protocol)(&TCG2_PROTOCOL_GUID, ptr::null_mut(), &mut tcg) }) || tcg.is_null() {
+        return false;
+    }
+    let mut data = [0u8; 72];
+    data[..32].copy_from_slice(&h.payload_hash);
+    data[32..64].copy_from_slice(&h.version);
+    data[64..].copy_from_slice(&h.key_id);
+    let desc = b"Atrium system image";
+    let mut ev = [0u8; 4 + 14 + 19];
+    let size = ev.len() as u32;
+    ev[0..4].copy_from_slice(&size.to_le_bytes());
+    ev[4..8].copy_from_slice(&14u32.to_le_bytes()); // header size
+    ev[8..10].copy_from_slice(&1u16.to_le_bytes()); // header version
+    ev[10..14].copy_from_slice(&9u32.to_le_bytes()); // PCR 9
+    ev[14..18].copy_from_slice(&0x0Du32.to_le_bytes()); // EV_IPL
+    ev[18..].copy_from_slice(desc);
+    let t = tcg as *mut Tcg2;
+    !is_error(unsafe { ((*t).hash_log_extend_event)(t, 0, data.as_ptr() as u64, data.len() as u64, ev.as_ptr()) })
+}
+
 /// Chooses, records, verifies; falls back once. Err if nothing can boot.
 pub unsafe fn boot_image(bs: &BootServices, disk: &Disk) -> BootResult<Loaded> {
     let sector = unsafe { disk.read(bs, disk.boot.first, 1)? };

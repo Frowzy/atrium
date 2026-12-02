@@ -381,3 +381,25 @@ fn encrypted_commits_are_still_all_or_nothing_and_tampering_stops_replay() {
     let v = Vault::open_with(disk, 4, Some(pass)).unwrap();
     assert_eq!(v.stats().objects, 0, "a tampered record is not trusted, nor anything after it");
 }
+
+#[test]
+fn a_keyed_vault_needs_its_key_and_keeps_the_key_area() {
+    let key = [0x42u8; 32];
+    let mut v = Vault::format_keyed(MemDisk::new(2048), 7, 1000, &key, b"slots and a sealed blob").unwrap();
+    let mut c = receipt(1, "c1");
+    c.content = b"code 4417".to_vec();
+    v.put(c).unwrap();
+    v.commit().unwrap();
+    let mut disk = v.into_device();
+    assert_eq!(Vault::<MemDisk>::inspect(&mut disk).unwrap(), Kind::Encrypted);
+    assert_eq!(Vault::<MemDisk>::key_area(&mut disk).unwrap().as_deref(), Some(&b"slots and a sealed blob"[..]));
+    disk.flush().unwrap();
+    assert!(!disk.durable.windows(9).any(|w| w == b"code 4417"));
+    assert!(matches!(Vault::open_with(disk.clone(), 9, Some(b"anything")), Err(_)));
+    assert!(matches!(Vault::open_keyed(disk.clone(), 9, &[0x43; 32]), Err(Error::WrongKey)));
+    let mut v = Vault::open_keyed(disk, 9, &key).unwrap();
+    assert_eq!(v.stats().objects, 1);
+    v.set_key_area(b"re-wrapped").unwrap();
+    let mut disk = v.into_device();
+    assert_eq!(Vault::<MemDisk>::key_area(&mut disk).unwrap().as_deref(), Some(&b"re-wrapped"[..]));
+}

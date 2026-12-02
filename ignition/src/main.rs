@@ -86,7 +86,10 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 pub extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     let start_tsc = x86::rdtsc();
     unsafe { x86::serial::init() };
-    log!("Atrium Ignition starting");
+    match option_env!("ATRIUM_IGNITION_TAG") {
+        Some(tag) => log!("Atrium Ignition starting ({tag})"),
+        None => log!("Atrium Ignition starting"),
+    }
     let err = match unsafe { boot(image, st, start_tsc) } {
         Ok(never) => match never {},
         Err(e) => e,
@@ -138,6 +141,9 @@ unsafe fn boot(image: Handle, st_ptr: *mut SystemTable, start_tsc: u64) -> BootR
     let (kernel_file, bundle, slot) = match unsafe { ab::find_disk(bs) } {
         Some(disk) => {
             let img = unsafe { ab::boot_image(bs, &disk)? };
+            if unsafe { ab::measure(bs, &img.header) } {
+                log!("measured the image into PCR 9 (TPM event log)");
+            }
             let (k0, kn) = img.header.kernel;
             let (b0, bn) = img.header.bundle;
             let kernel = &img.payload[k0 as usize..(k0 + kn) as usize];

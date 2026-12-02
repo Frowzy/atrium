@@ -111,6 +111,7 @@ pub extern "sysv64" fn keel_entry(info: &'static BootInfo) -> ! {
         power: None,
         boot_key: info.signing_key,
         image: image.clone(),
+        tpm: acpi.tpm_crb,
     };
 
     smp::start_aps(&acpi);

@@ -193,77 +193,165 @@ fn unlock(vault: &mut VaultClient, glass: Handle, chord: Option<Handle>) -> bool
     let new = state == 2;
     println!("warden: {}", if new { "the Vault is new: choose a passphrase" } else { "the Vault is locked: waiting for the passphrase" });
     secure(true);
+    /// What the Seal is asking for.
+    #[derive(PartialEq)]
+    enum Ask {
+        Pass,
+        PassAgain,
+        Recovery,
+        NewPass,
+        NewPassAgain,
+        ShowRecovery(String),
+    }
+    let mut ask = Ask::Pass;
     let mut buf: Vec<u8> = Vec::new();
     let mut first: Option<Vec<u8>> = None;
+    let mut recovery: Vec<u8> = Vec::new();
+    let mut reason = String::new();
     let mut note = String::new();
     let wipe = |b: &mut Vec<u8>| {
         b.iter_mut().for_each(|x| *x = 0);
         b.clear();
     };
+    let done = |glass: Handle| {
+        let _ = rt::send(glass, &Writer::new(ui::SET_CARD).u32(ui::INDEX, 0).finish(), &[]);
+    };
     loop {
-        let ask = match (new, first.is_some()) {
-            (true, false) => "Choose a passphrase for the Vault (8+ characters)",
-            (true, true) => "Type the same passphrase again",
-            _ => "The Vault is locked: type your passphrase",
-        };
         let dots: String = core::iter::repeat_n('•', buf.len().min(40)).collect();
-        let status = format!("{ask}, then Enter  {dots}{note}");
+        let (prompt, typed, title, lines): (String, String, &str, [&str; 3]) = match &ask {
+            Ask::Pass if new => ("Choose a passphrase for the Vault (8+ characters)".into(), dots, "A new, encrypted Vault", ["Your things are encrypted on this disk.", "Type the passphrase: the Seal below takes it;", "neither Claude nor the conversation ever sees it."]),
+            Ask::Pass => ("The Vault is locked: type your passphrase".into(), dots, "The Vault is locked", ["Your things are encrypted on this disk.", "Type the passphrase: the Seal below takes it;", "neither Claude nor the conversation ever sees it."]),
+            Ask::PassAgain | Ask::NewPassAgain => ("Type the same passphrase again".into(), dots, "Choosing a passphrase", ["Type it once more, to be sure.", "", ""]),
+            Ask::Recovery => (
+                format!("{reason}. Type your recovery key"),
+                String::from_utf8_lossy(&buf).into_owned(),
+                "The Vault needs its recovery key",
+                ["The TPM keeps the Vault's key only for the startup it was sealed to.", "A firmware update, another boot loader or another computer changes that.", "The recovery key (written down when the Vault was made) opens it."],
+            ),
+            Ask::NewPass => ("Now choose a passphrase (8+ characters): the Vault is sealed again to this startup".into(), dots, "Sealing the Vault again", ["After a recovery, the key is sealed to the startup as it is now,", "under the passphrase you choose here.", ""]),
+            Ask::ShowRecovery(key) => (
+                format!("Recovery key: {key}  (write it down; press Enter when done)"),
+                String::new(),
+                "Write down your recovery key",
+                ["If this machine's startup changes (a firmware update, another boot loader),", "the TPM won't release the Vault's key; this key opens it then.", "It is shown only now. It never reaches Claude or the conversation."],
+            ),
+        };
+        let status = format!("{prompt}, then Enter  {typed}{note}");
         let _ = rt::send(glass, &Writer::new(ui::SET_SEAL).str(ui::TEXT, "Unlocking: keys go to the Seal, not to Claude").str(ui::STATUS, &status).finish(), &[]);
-        let card = Writer::new(ui::SET_CARD)
-            .u32(ui::INDEX, 0)
-            .str(ui::TITLE, if new { "A new, encrypted Vault" } else { "The Vault is locked" })
-            .str(ui::COLUMN, "")
-            .str(ui::CELL, "Your things are encrypted on this disk.")
-            .str(ui::CELL, "Type the passphrase: the Seal below takes it;")
-            .str(ui::CELL, "neither Claude nor the conversation ever sees it.")
-            .u8(ui::PINNED, 1)
-            .finish();
-        let _ = rt::send(glass, &card, &[]);
+        let mut card = Writer::new(ui::SET_CARD).u32(ui::INDEX, 0).str(ui::TITLE, title).str(ui::COLUMN, "");
+        for l in lines {
+            card = card.str(ui::CELL, l);
+        }
+        let _ = rt::send(glass, &card.u8(ui::PINNED, 1).finish(), &[]);
         if rt::wait(&[chord], None).is_err() {
             return false;
         }
         while let Ok((data, _)) = rt::try_recv(chord) {
             let Some(r) = Reader::new(&data) else { continue };
             match r.kind {
-                input::TEXT => buf.extend_from_slice(r.get(input::CHAR).unwrap_or(&[])),
+                input::TEXT if !matches!(ask, Ask::ShowRecovery(_)) => buf.extend_from_slice(r.get(input::CHAR).unwrap_or(&[])),
                 input::KEY if r.u32(input::PRESSED).unwrap_or(0) != 0 => match r.u32(input::CODE).map(|c| c as u16) {
                     Some(input::KEY_BACKSPACE) => {
                         while buf.pop().is_some_and(|b| b & 0xC0 == 0x80) {}
                     }
                     Some(input::KEY_ENTER) => {
                         note.clear();
-                        if new && first.is_none() {
-                            if buf.len() < 8 {
-                                note = String::from("  (at least 8 characters)");
-                                wipe(&mut buf);
-                            } else {
-                                first = Some(core::mem::take(&mut buf));
-                                println!("warden: type the passphrase again");
-                            }
-                            continue;
-                        }
-                        if let Some(mut f) = first.take() {
-                            let same = f == buf;
-                            wipe(&mut f);
-                            if !same {
-                                note = String::from("  (they didn't match; choose again)");
-                                println!("warden: the passphrases didn't match");
-                                wipe(&mut buf);
-                                continue;
-                            }
-                        }
-                        let result = vault.unlock(&buf);
-                        wipe(&mut buf);
-                        match result {
-                            Ok(()) => {
+                        match ask {
+                            Ask::ShowRecovery(_) => {
                                 secure(false);
-                                println!("warden: {}", if new { "the Vault is encrypted with the new passphrase" } else { "the Vault is unlocked" });
-                                let _ = rt::send(glass, &Writer::new(ui::SET_CARD).u32(ui::INDEX, 0).finish(), &[]);
+                                done(glass);
+                                println!("warden: the recovery key was shown; the Vault is open");
                                 return true;
                             }
-                            Err(e) => {
-                                println!("warden: unlock failed: {e}");
-                                note = format!("  ({e}; try again)");
+                            Ask::Pass | Ask::NewPass if (new || ask == Ask::NewPass) && buf.len() < 8 => {
+                                note = String::from("  (at least 8 characters)");
+                                wipe(&mut buf);
+                            }
+                            Ask::Pass if new => {
+                                first = Some(core::mem::take(&mut buf));
+                                ask = Ask::PassAgain;
+                                println!("warden: type the passphrase again");
+                            }
+                            Ask::NewPass => {
+                                first = Some(core::mem::take(&mut buf));
+                                ask = Ask::NewPassAgain;
+                            }
+                            Ask::Recovery => {
+                                recovery = core::mem::take(&mut buf);
+                                ask = Ask::NewPass;
+                            }
+                            Ask::PassAgain | Ask::NewPassAgain => {
+                                let mut f = first.take().unwrap_or_default();
+                                let same = f == buf;
+                                wipe(&mut f);
+                                if !same {
+                                    note = String::from("  (they didn't match; choose again)");
+                                    println!("warden: the passphrases didn't match");
+                                    wipe(&mut buf);
+                                    ask = if ask == Ask::PassAgain { Ask::Pass } else { Ask::NewPass };
+                                    continue;
+                                }
+                                if ask == Ask::NewPassAgain {
+                                    let result = vault.recover(&recovery, &buf);
+                                    wipe(&mut buf);
+                                    match result {
+                                        Ok(()) => {
+                                            wipe(&mut recovery);
+                                            secure(false);
+                                            done(glass);
+                                            println!("warden: recovered; the Vault's key is sealed again to this startup");
+                                            return true;
+                                        }
+                                        Err(e) => {
+                                            wipe(&mut recovery);
+                                            println!("warden: recovery failed: {e}");
+                                            note = format!("  ({e})");
+                                            ask = Ask::Recovery;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                let result = vault.unlock(&buf);
+                                wipe(&mut buf);
+                                match result {
+                                    Ok(key) if !key.is_empty() => {
+                                        println!("warden: the Vault is encrypted with the new passphrase and sealed to the TPM; its recovery key is shown once, in the Seal");
+                                        ask = Ask::ShowRecovery(key);
+                                    }
+                                    Ok(_) => {
+                                        secure(false);
+                                        done(glass);
+                                        println!("warden: the Vault is encrypted with the new passphrase");
+                                        return true;
+                                    }
+                                    Err(e) => {
+                                        println!("warden: unlock failed: {e}");
+                                        note = format!("  ({e}; try again)");
+                                        ask = Ask::Pass;
+                                    }
+                                }
+                            }
+                            Ask::Pass => {
+                                let result = vault.unlock(&buf);
+                                wipe(&mut buf);
+                                match result {
+                                    Ok(_) => {
+                                        secure(false);
+                                        done(glass);
+                                        println!("warden: the Vault is unlocked");
+                                        return true;
+                                    }
+                                    Err(e) if e.starts_with("recovery needed: ") => {
+                                        reason = String::from(&e["recovery needed: ".len()..]);
+                                        reason = reason[..1].to_uppercase() + &reason[1..];
+                                        println!("warden: the Vault needs its recovery key: {e}");
+                                        ask = Ask::Recovery;
+                                    }
+                                    Err(e) => {
+                                        println!("warden: unlock failed: {e}");
+                                        note = format!("  ({e}; try again)");
+                                    }
+                                }
                             }
                         }
                     }

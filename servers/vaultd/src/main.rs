@@ -13,6 +13,8 @@ use rt::{Bootstrap, Error, Handle, println};
 use vault::{BlockDevice, Change, Cond, Query, Vault};
 use virtio::blk::Blk;
 
+mod keys;
+
 rt::entry!(main);
 
 /// The disk: NVMe on real machines, virtio-blk in plain QEMU.
@@ -166,8 +168,42 @@ impl BlockDevice for Disk {
     }
 }
 
+/// A Vault waiting for its passphrase.
+struct Locked {
+    disk: Disk,
+    new: bool,
+    /// Keys sealed to the TPM (None: a passphrase-only Vault).
+    area: Option<keys::KeyArea>,
+}
+
+type Chip = tpm::Tpm<keys::Crb>;
+
+fn open_tpm(boot: &mut Bootstrap) -> Option<Chip> {
+    let mem = boot.take("tpm")?;
+    let phys = boot.config_str("tpm.phys").and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())?;
+    let (base, _) = rt::mem_map(mem).ok()?;
+    let mut chip = tpm::Tpm::new(keys::Crb { base, phys });
+    if let Err(e) = chip.startup() {
+        println!("vaultd: the TPM didn't start: {e:?}");
+        return None;
+    }
+    match chip.pcr_read(&[0, 2, 4, 7, 9]) {
+        Ok(v) => {
+            let short: Vec<String> = v.iter().map(|d| crypto::hex(&d[..3])).collect();
+            println!("vaultd: TPM 2.0 ready (CRB); PCRs 0,2,4,7,9 begin {}", short.join(" "));
+            Some(chip)
+        }
+        Err(e) => {
+            println!("vaultd: the TPM didn't answer: {e:?}");
+            None
+        }
+    }
+}
+
 fn main(mut boot: Bootstrap) {
     let dev = boot.take("device").expect("no vault disk");
+    let mut chip = open_tpm(&mut boot);
+    let show_recovery = boot.config_str("vault.show-recovery").is_some();
     let clients: Vec<Handle> = (0..8).filter_map(|i| boot.take(&alloc::format!("client{i}"))).collect();
     let is_nvme = rt::pci::info(dev).is_ok_and(|(_, _, class, sub)| (class, sub) == (0x01, 0x08));
     let (mut disk, serial) = if is_nvme {
@@ -199,16 +235,23 @@ fn main(mut boot: Bootstrap) {
     // for its passphrase, which reaches us only from the broker.
     let encrypt = boot.config_str("vault.encrypt").is_some();
     let kind = Vault::inspect(&mut disk).unwrap_or(vault::Kind::Unformatted);
-    let mut locked: Option<(Disk, bool)> = None;
+    let mut locked: Option<Locked> = None;
     let mut vault = None;
     match kind {
         vault::Kind::Encrypted => {
-            println!("vaultd: vault on {serial:?} is encrypted; locked until the broker unlocks it");
-            locked = Some((disk, false));
+            let area = Vault::<Disk>::key_area(&mut disk).ok().flatten().and_then(|a| keys::KeyArea::decode(&a));
+            println!(
+                "vaultd: vault on {serial:?} is encrypted{}; locked until the broker unlocks it",
+                if area.is_some() { ", its key sealed to the TPM" } else { "" }
+            );
+            locked = Some(Locked { disk, new: false, area });
         }
         vault::Kind::Unformatted if encrypt => {
-            println!("vaultd: disk {serial:?} has no vault; it will be encrypted with the passphrase the person chooses");
-            locked = Some((disk, true));
+            println!(
+                "vaultd: disk {serial:?} has no vault; it will be encrypted with the passphrase the person chooses{}",
+                if chip.is_some() { ", sealed to this machine's TPM" } else { "" }
+            );
+            locked = Some(Locked { disk, new: true, area: None });
         }
         _ => match Vault::open_or_format(disk, rt::random_u64(), rt::unix_time()) {
             Ok((v, formatted)) => {
@@ -241,10 +284,19 @@ fn main(mut boot: Bootstrap) {
                         }
                         None => {
                             let t_open = rt::now_us();
-                            let (reply, opened) = handle_locked(&mut locked, &data, &serial);
+                            let (reply, opened) = handle_locked(&mut locked, &data, &serial, chip.as_mut(), show_recovery);
                             if let Some(v) = opened {
                                 announce(&v, &serial, t_open);
                                 vault = Some(v);
+                                // Done with the TPM until the next boot: an orderly
+                                // shutdown now, so resets later don't count as
+                                // guesses against the passphrase.
+                                if let Some(mut c) = chip.take() {
+                                    match c.shutdown() {
+                                        Ok(()) => println!("vaultd: done with the TPM until the next boot (orderly shutdown)"),
+                                        Err(e) => println!("vaultd: the TPM didn't take the shutdown: {e:?}"),
+                                    }
+                                }
                             }
                             reply
                         }
@@ -286,35 +338,117 @@ fn announce(v: &Vault<Disk>, serial: &str, t0: u64) {
 }
 
 /// Requests while locked: only the lock state and the passphrase.
-fn handle_locked(locked: &mut Option<(Disk, bool)>, data: &[u8], serial: &str) -> (Vec<u8>, Option<Vault<Disk>>) {
+fn handle_locked(locked: &mut Option<Locked>, data: &[u8], serial: &str, chip: Option<&mut Chip>, show_recovery: bool) -> (Vec<u8>, Option<Vault<Disk>>) {
     let Some(r) = Reader::new(data) else { return (err(0, "malformed"), None) };
     let req = r.u32(msg::REQ).unwrap_or(0);
-    let new = locked.as_ref().is_some_and(|(_, n)| *n);
+    let new = locked.as_ref().is_some_and(|l| l.new);
+    let ok = |text: &str| Writer::new(msg::OK).u32(msg::REQ, req).str(msg::TEXT, text).finish();
     match r.kind {
         msg::LOCK_STATE => (Writer::new(msg::OK).u32(msg::REQ, req).u8(msg::FLAG, if new { 2 } else { 1 }).finish(), None),
         msg::UNLOCK => {
             let pass = r.get(msg::TEXT).unwrap_or(&[]).to_vec();
-            let Some((mut disk, new)) = locked.take() else { return (err(req, "not locked"), None) };
+            let Some(mut l) = locked.take() else { return (err(req, "not locked"), None) };
             let t = rt::now_us();
-            let result = if new {
-                Vault::format_encrypted(disk, rt::random_u64(), rt::unix_time(), &pass, KDF_ITERATIONS).map_err(|e| alloc::format!("{e:?}"))
-            } else {
-                match Vault::<Disk>::check_passphrase(&mut disk, &pass) {
-                    Ok(true) => Vault::open_with(disk, rt::random_u64(), Some(&pass)).map_err(|e| alloc::format!("{e:?}")),
-                    Ok(false) => {
-                        *locked = Some((disk, false));
-                        Err(String::from("wrong passphrase"))
-                    }
-                    Err(e) => Err(alloc::format!("{e:?}")),
+            // A new Vault on a machine with a TPM: sealed, with a recovery key.
+            if l.new {
+                if let Some(chip) = chip {
+                    let made = keys::create(chip, &pass).and_then(|(master, area, recovery)| {
+                        Vault::format_keyed(l.disk, rt::random_u64(), rt::unix_time(), &master, &area.encode())
+                            .map(|v| (v, recovery))
+                            .map_err(|e| alloc::format!("{e:?}"))
+                    });
+                    println!("vaultd: keys made and sealed in {} ms", (rt::now_us() - t) / 1000);
+                    return match made {
+                        Ok((v, recovery)) => {
+                            println!("vaultd: {serial:?} encrypted with a new passphrase; its key is sealed to this machine's TPM (PCRs 0, 2, 4, 7)");
+                            if show_recovery {
+                                println!("vaultd: [dev] recovery key {recovery}");
+                            }
+                            (ok(&recovery), Some(v))
+                        }
+                        Err(e) => (err_text(req, &e), None),
+                    };
                 }
+                let result = Vault::format_encrypted(l.disk, rt::random_u64(), rt::unix_time(), &pass, KDF_ITERATIONS);
+                println!("vaultd: key derivation took {} ms", (rt::now_us() - t) / 1000);
+                return match result {
+                    Ok(v) => {
+                        println!("vaultd: {serial:?} encrypted with a new passphrase");
+                        (ok(""), Some(v))
+                    }
+                    Err(e) => (err(req, e), None),
+                };
+            }
+            // A Vault sealed to the TPM.
+            if let Some(area) = &l.area {
+                let result = keys::unlock(chip, area, &pass);
+                println!("vaultd: key derivation and unsealing took {} ms", (rt::now_us() - t) / 1000);
+                return match result {
+                    Ok(master) => match Vault::open_keyed(l.disk, rt::random_u64(), &master) {
+                        Ok(v) => {
+                            println!("vaultd: {serial:?} unlocked (the TPM released its key: the startup is as sealed)");
+                            (ok(""), Some(v))
+                        }
+                        Err(e) => (err(req, e), None),
+                    },
+                    Err(why) => {
+                        let msg = match why {
+                            keys::Refused::WrongPassphrase => String::from("wrong passphrase (the TPM counts wrong tries)"),
+                            keys::Refused::Lockout => String::from("too many wrong passphrases: the TPM is waiting before it accepts more"),
+                            keys::Refused::Recovery(reason) => alloc::format!("recovery needed: {reason}"),
+                        };
+                        println!("vaultd: {msg}");
+                        *locked = Some(l);
+                        (err_text(req, &msg), None)
+                    }
+                };
+            }
+            // A passphrase-only Vault.
+            let result = match Vault::<Disk>::check_passphrase(&mut l.disk, &pass) {
+                Ok(true) => Vault::open_with(l.disk, rt::random_u64(), Some(&pass)).map_err(|e| alloc::format!("{e:?}")),
+                Ok(false) => {
+                    *locked = Some(l);
+                    Err(String::from("wrong passphrase"))
+                }
+                Err(e) => Err(alloc::format!("{e:?}")),
             };
             println!("vaultd: key derivation took {} ms", (rt::now_us() - t) / 1000);
             match result {
                 Ok(v) => {
-                    println!("vaultd: {serial:?} {}", if new { "encrypted with a new passphrase" } else { "unlocked" });
-                    (Writer::new(msg::OK).u32(msg::REQ, req).finish(), Some(v))
+                    println!("vaultd: {serial:?} unlocked");
+                    (ok(""), Some(v))
                 }
                 Err(e) => (err_text(req, &e), None),
+            }
+        }
+        msg::RECOVER => {
+            let Some(l) = locked.take() else { return (err(req, "not locked"), None) };
+            let Some(area) = &l.area else {
+                *locked = Some(l);
+                return (err_text(req, "this Vault has no recovery key"), None);
+            };
+            let recovery = r.get(msg::TEXT).unwrap_or(&[]).to_vec();
+            let pass = r.get(msg::VALUE).unwrap_or(&[]).to_vec();
+            match keys::recover(chip, area, &recovery, &pass) {
+                Ok((master, new_area)) => match Vault::open_keyed(l.disk, rt::random_u64(), &master) {
+                    Ok(mut v) => {
+                        let resealed = match &new_area {
+                            Some(a) => v.set_key_area(&a.encode()).is_ok(),
+                            None => false,
+                        };
+                        println!(
+                            "vaultd: {serial:?} opened with the recovery key; {}",
+                            if resealed { "its key is sealed again, to this machine's startup as it is now" } else { "no TPM here, so it can't be sealed again" }
+                        );
+                        (ok(""), Some(v))
+                    }
+                    Err(e) => (err(req, e), None),
+                },
+                Err(e) => {
+                    println!("vaultd: recovery refused: {e}");
+                    *locked = Some(l);
+                    (err_text(req, &e), None)
+                }
             }
         }
         _ => (err_text(req, "the vault is locked"), None),

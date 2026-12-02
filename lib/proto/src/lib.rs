@@ -407,6 +407,9 @@ pub mod vault {
     /// next to boot, on trial: FLAG 0 = begin (COUNT = size), 1 = data (ID =
     /// offset, CONTENT), 2 = end → OK with TEXT. Broker only.
     pub const INSTALL: u8 = 0x5E;
+    /// A TPM-sealed Vault whose startup changed: TEXT = recovery key, VALUE
+    /// = the new passphrase → OK (the key is sealed again).
+    pub const RECOVER: u8 = 0x5F;
     // Replies; every reply carries REQ.
     pub const OK: u8 = 0x60; // ID, VERSION (put) | COUNT, CONFLICTS (revert) | stats fields
     pub const OBJECT: u8 = 0x61; // ID, VERSION, TYPE, KEY/VALUE*, CONTENT, ACTOR, CAUSE, TIME, DELETED

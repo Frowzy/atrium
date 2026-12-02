@@ -21,4 +21,5 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("signing_key.rs");
     fs::write(out, format!("/// The public key system images must be signed with.\npub const SIGNING_KEY: [u8; 32] = {public:?};\n")).unwrap();
     println!("cargo:rerun-if-changed={}", seed_path.display());
+    println!("cargo:rerun-if-env-changed=ATRIUM_IGNITION_TAG");
 }

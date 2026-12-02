@@ -173,6 +173,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tpm"
+version = "0.1.0"
+
+[[package]]
 name = "ui"
 version = "0.1.0"
 dependencies = [
@@ -202,10 +206,12 @@ dependencies = [
 name = "vaultd"
 version = "0.1.0"
 dependencies = [
+ "crypto",
  "nvme",
  "rt",
  "shell",
  "sysimage",
+ "tpm",
  "vault",
  "virtio",
 ]
@@ -250,6 +256,7 @@ dependencies = [
  "media",
  "shell",
  "sysimage",
+ "tpm",
  "ui",
  "vault",
  "web",

@@ -12,3 +12,4 @@ ui = { path = "../lib/ui" }
 vault = { path = "../lib/vault" }
 web = { path = "../lib/web" }
 sysimage = { path = "../lib/sysimage" }
+tpm = { path = "../lib/tpm" }

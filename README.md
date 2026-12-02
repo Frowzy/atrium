@@ -124,6 +124,9 @@ The spikes in docs/spikes/ explain what that means.
 | 5. Network card | An Intel igb-family driver (`lib/igb`: the 82576 in QEMU, plus the I210 and I225/I226) sits under netd's TCP/IP stack. With no virtio device on the main path (Intel card, USB keyboard and stick, Vault on NVMe), the benchmark matches the simulator, 87 of 87 (`cargo xtask bench --qemu --usb --nvme --nic igb`) |
 | 6a. Power | Our own AML interpreter (`lib/aml`), tested against iasl-compiled tables and QEMU's own firmware code, runs in a Keel thread. The power button shuts down cleanly (S5) with everything already in the Vault. Closing the lid turns the screen off (`cargo xtask run --lid closed`) |
 | 6b. A/B images | A GPT system disk with two slots for Ed25519-signed images (our own Ed25519, RFC 8032 vectors). Ignition checks the signature and hash, gives a new image three tries until the running system confirms it, and otherwise rolls back. Updates come from a USB stick, verified by the broker and approved with the chord (`cargo xtask abtest`: 7 scenarios, 15 boots, virtio and NVMe) |
+| 6c. TPM | Measured boot: the firmware and Ignition into PCRs 0–7, the image into PCR 9. A TPM 2.0 client (`lib/tpm`, checked against swtpm) seals the Vault's key to the firmware and boot loader, with the passphrase as the TPM's own authorization, so wrong guesses are counted by the TPM. A recovery key is shown once. A swapped boot loader or another machine needs the recovery key (`cargo xtask tpmtest`) |
+
+**M2 is complete in QEMU.** With no virtio device on its main path, the benchmark matches the simulator, 87 of 87. What remains for a daily machine is physical: real hardware, an i8042 laptop keyboard driver, USB hubs, and the real model (an API key).
 
 ## Known limits (M0)
 

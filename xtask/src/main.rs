@@ -8,6 +8,8 @@
 //!   cargo xtask bench [options]       run the benchmark (see bench.rs, bench/README.md)
 //!   cargo xtask disk [--b CURRENT] build target/system.img: GPT, ESP, signed slot A (and B)
 //!   cargo xtask abtest [--nvme]       updates and rollbacks across reboots on that disk
+//!   cargo xtask tpmcheck              lib/tpm against swtpm on the host
+//!   cargo xtask tpmtest               a TPM-sealed Vault: reboots, wrong passphrase, swapped boot loader, another TPM
 //!   cargo xtask powercut [--nvme] [--rounds N]
 //!                                     crash QEMU mid-import N times; the Vault must recover
 //!
@@ -28,6 +30,8 @@
 //!   --nvme            the Vault disk is an NVMe controller (else virtio-blk)
 //!   --system          boot from target/system.img (A/B slots, Vault partition; `cargo xtask disk`)
 //!   --update-on-stick V   with --media: a signed system image V on the stick ("evil": another key)
+//!   --tpm, --fresh-tpm    a TPM 2.0 (swtpm), state kept in target/run/tpm (or started afresh)
+//!   --show-recovery   dev only: print a new Vault's recovery key in the log (for tests)
 //!   --usb             keyboard and stick on an xHCI controller (USB) instead of virtio
 //!   --nic MODEL       the network card: virtio (default) or igb (Intel 82576)
 //!   --lid open|closed add a test lid device to the ACPI tables (xtask/acpi/lid.asl, via iasl)
@@ -46,6 +50,7 @@ mod corpus;
 mod enrich;
 mod screen;
 mod sim;
+mod tpm;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -86,6 +91,8 @@ fn main() -> ExitCode {
         Some("powercut") => build().and_then(|_| powercut(&args[1..])),
         Some("disk") => build().and_then(|_| ab::disk_command(&args[1..])),
         Some("abtest") => build().and_then(|_| ab::abtest(&args[1..])),
+        Some("tpmcheck") => tpm::check(),
+        Some("tpmtest") => build().and_then(|_| tpm::tpmtest()),
         _ => {
             eprintln!("usage: cargo xtask <build|run|test|provenance|sim|bench|powercut> [options]");
             return ExitCode::from(2);
@@ -249,6 +256,9 @@ struct RunOptions {
     /// Put a signed system image on the stick as atrium-update.img (a
     /// version label, or "evil" for one signed with another key).
     update: Option<String>,
+    /// A TPM 2.0 (swtpm, CRB) whose state persists in target/run/tpm.
+    tpm: bool,
+    fresh_tpm: bool,
     /// Add a test lid device, "open" or "closed" (an SSDT compiled from xtask/acpi/lid.asl).
     lid: Option<String>,
 }
@@ -276,6 +286,8 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
         lid: None,
         system: false,
         update: None,
+        tpm: false,
+        fresh_tpm: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -294,6 +306,9 @@ fn parse_run(args: &[String]) -> Result<RunOptions, String> {
             "--usb" => o.usb = true,
             "--system" => o.system = true,
             "--update-on-stick" => o.update = Some(val()?),
+            "--tpm" => o.tpm = true,
+            "--fresh-tpm" => o.fresh_tpm = true,
+            "--show-recovery" => o.fw_cfg.push(("opt/atrium/show-recovery".into(), root().join("Cargo.toml"))),
             "--nic" => o.nic = val()?,
             "--lid" => o.lid = Some(val()?),
             "--stick-later" => o.stick_later = true,
@@ -585,12 +600,54 @@ fn run_qemu(o: &RunOptions) -> Result<(), String> {
     for (name, path) in &o.fw_cfg {
         cmd.args(["-fw_cfg", &format!("name={name},file={}", path.display())]);
     }
+    // A software TPM (swtpm, a dev tool) on a socket; QEMU exposes it as a
+    // CRB device and OVMF measures the firmware and Ignition into it.
+    let mut swtpm = None;
+    if o.tpm {
+        let state = run_dir.join("tpm");
+        if o.fresh_tpm {
+            let _ = fs::remove_dir_all(&state);
+        }
+        fs::create_dir_all(&state).map_err(|e| e.to_string())?;
+        let sock = run_dir.join("swtpm.sock");
+        let _ = fs::remove_file(&sock);
+        let child = Command::new("swtpm")
+            .args(["socket", "--tpm2", "--terminate"])
+            .arg("--tpmstate")
+            .arg(format!("dir={}", state.display()))
+            .arg("--ctrl")
+            .arg(format!("type=unixio,path={}", sock.display()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("swtpm: {e}"))?;
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            sleep(Duration::from_millis(50));
+        }
+        cmd.args(["-chardev", &format!("socket,id=chrtpm,path={}", sock.display())]);
+        cmd.args(["-tpmdev", "emulator,id=tpm0,chardev=chrtpm", "-device", "tpm-crb,tpmdev=tpm0"]);
+        swtpm = Some(child);
+    }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let start = Instant::now();
     let mut child = cmd.spawn().map_err(|e| format!("starting qemu: {e}"))?;
     let result = supervise(&mut child, o, &serial, &qmp, start);
     let _ = child.kill();
     let _ = child.wait();
+    if let Some(mut t) = swtpm {
+        // It exits when QEMU lets go; give it a moment to save its state.
+        for _ in 0..40 {
+            if t.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(50));
+        }
+        let _ = t.kill();
+        let _ = t.wait();
+    }
     if result.is_err() {
         let mut err = String::new();
         if let Some(mut e) = child.stderr.take() {
