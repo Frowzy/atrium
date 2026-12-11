@@ -1,0 +1,15 @@
+// Workout logs ("2026-11-02 run 5 km", one per line) become habit entries.
+skill workout_habits(notes: Read<note>, docs: Read<document>, habits: Change<habit>) -> num {
+    let logs = notes.find("note where text ~ \"workout log\"") + docs.find("document where text ~ \"workout log\"")
+    let n = 0
+    for log in logs {
+        for line in lines(log.content()) {
+            let w = words(line)
+            if len(w) == 4 and is_date(w[0]) and is_num(w[2]) and lower(w[3]) == "km" {
+                habits.create({name: "workout", date: w[0], activity: w[1], km: num(w[2]), title: "workout " + w[0]})
+                n = n + 1
+            }
+        }
+    }
+    return n
+}

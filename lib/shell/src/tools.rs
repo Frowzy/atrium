@@ -1,4 +1,4 @@
-//! Claude's interface to the shell: two tools, a schema summary and the
+//! Claude's interface to the shell: three tools, a schema summary and the
 //! system prompt that teaches the query language.
 
 use crate::{Outcome, Row, Shell, Store};
@@ -27,6 +27,28 @@ Views: table k1 k2 ... | list [k] | grid | count | total k | group k [total k] [
 Lenses: views the person kept (type lens: title, program, pinned). Change one with
   update lens where title = \"...\" set program=\"...\" and it updates on their screen.
 Quote values with spaces: merchant = \"Café Lisboa\".";
+
+/// Weft, for what the query language can't say: logic per item, arithmetic,
+/// parsing text into objects. Kept short: it lives in the cached prompt.
+pub const WEFT: &str = "\
+Skills (run_skill): small programs in Weft, for what a query can't say (arithmetic per item, parsing
+text into objects, rules that compare items). One `skill`, plus optional `fn` helpers:
+  skill name(notes: Read<note>, out: Change<habit>) -> num { ... }
+Parameters are capabilities, and the only way in: Read<T> has .all() and .find(\"<read query of type T>\");
+  Change<T> has .create({k: v, ...}[, content]), .set(obj, \"key\", value), .append(obj, \"text\"), .delete(obj).
+  Change<T> does not read: declare Read<T> too to change existing objects.
+Types: num (exact decimal, 6 places), text, bool, obj, props {k: v}, [T], map<T>.
+Objects: o.key is a property as text (\"\" if missing), o.id, o.type, o.has(\"k\"), o.content() (its text).
+Statements: let x = e | let xs: [text] = [] | x = e | xs[i] = e | xs.push(e) | if c { } else if c { } else { }
+  | for x in list { } (a map gives its keys, sorted) | while c { } | break | continue | return e.
+  Newlines end statements. Values are copied on assignment.
+Operators: + - * / % (text + text joins), == != < <= > >=, and or not.
+Builtins: len text num is_num round(n[, places]) abs floor min max sum lines words split join trim lower upper
+  contains starts_with ends_with replace slice(x, start, end) range(a, b) sort reverse keys has(map, k)
+  map() (needs a type: let m: map<num> = map()) today is_date date_add(d, days) days_between(a, b) weekday(d).
+num(t) reads \"12,50\", \"€3.20\". Dates are \"YYYY-MM-DD\" text.
+Everything the skill changes is one change: the person can undo it in one step. Its return value is
+shown to the person and to you. Errors come back with the line and a hint: fix and run again.";
 
 pub fn tool_defs() -> Value {
     let prop = |desc: &str| Value::obj(vec![("type", "string".into()), ("description", desc.into())]);
@@ -59,6 +81,16 @@ pub fn tool_defs() -> Value {
             ),
             ("input_schema", schema(vec![("program", prop("A write program in the Vault query language"))], vec!["program"])),
         ]),
+        Value::obj(vec![
+            ("name", "run_skill".into()),
+            (
+                "description",
+                "Run a Weft skill: a small program for logic the query language can't express. It reads and changes only \
+                 the types its parameters name. Its changes are applied as one undoable step, or the person is asked in the Seal."
+                    .into(),
+            ),
+            ("input_schema", schema(vec![("source", prop("The Weft source of one skill"))], vec!["source"])),
+        ]),
     ])
 }
 
@@ -87,12 +119,17 @@ pub fn system_prompt(schema: &str, today: &str) -> String {
         "You are Claude, the shell of Atrium, a Claude-first operating system. The person has no files or folders: \
 their things live in the Vault, and you reach them with two tools that take programs in a small query language. \
 Results appear on the person's screen as views; you only get a summary, so don't repeat the data back. \
-After a tool call, answer in one short plain sentence. Today is {today}.\n\n{LANGUAGE}\n\nWhat the Vault holds (type (count): keys):\n{schema}"
+After a tool call, answer in one short plain sentence. Today is {today}.\n\n{LANGUAGE}\n\n{WEFT}\n\nWhat the Vault holds (type (count): keys):\n{schema}"
     )
 }
 
 /// Runs a tool call. Returns the outcome (for the canvas and the journal).
 pub fn run(shell: &mut Shell, store: &mut dyn Store, name: &str, input: &Value, time: u64) -> Outcome {
+    if name == "run_skill" {
+        let Some(src) = input.str("source") else { return Outcome::Error(String::from("missing \"source\"")) };
+        let today = shell.today.clone();
+        return shell.run_skill(store, src, "claude", &today, time);
+    }
     let Some(program) = input.str("program") else { return Outcome::Error(String::from("missing \"program\"")) };
     let is_write = match crate::query::parse_many(program) {
         Ok(p) => p[0].write.is_some(),

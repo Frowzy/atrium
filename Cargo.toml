@@ -29,6 +29,7 @@ members = [
     "lib/sysimage",
     "lib/tpm",
     "lib/ps2",
+    "lib/weft",
     "lib/usb",
     "lib/shell", "lib/sysimage",
     "lib/gfx",
@@ -40,7 +41,7 @@ members = [
     "xtask",
 ]
 # Host-buildable crates only. Boot crates are built per-target by `cargo xtask build`.
-default-members = ["lib/aml", "lib/bootinfo", "lib/crypto", "lib/elf", "lib/fat", "lib/gfx", "lib/heap", "lib/igb", "lib/media", "lib/net", "lib/proto", "lib/ps2", "lib/shell", "lib/sysimage", "lib/tpm", "lib/ui", "lib/usb", "lib/vault", "lib/x509", "lib/tls", "lib/web", "xtask"]
+default-members = ["lib/aml", "lib/bootinfo", "lib/crypto", "lib/elf", "lib/fat", "lib/gfx", "lib/heap", "lib/igb", "lib/media", "lib/net", "lib/proto", "lib/ps2", "lib/shell", "lib/weft", "lib/sysimage", "lib/tpm", "lib/ui", "lib/usb", "lib/vault", "lib/x509", "lib/tls", "lib/web", "xtask"]
 
 [workspace.package]
 version = "0.1.0"

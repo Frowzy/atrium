@@ -8,13 +8,16 @@ requests replay earlier assistant turns unchanged (append-only history).
 With a tasks file (bench/tasks.txt) it plays the benchmark's oracle: when the
 person's message is a task's "say:" text, it answers with tool_use blocks
 carrying that task's programs, one per round, then a short text reply."""
-import http.server, json, ssl, sys, time
+import http.server, json, os, ssl, sys, time
 
 ORACLE = {}
+SKILLS = "."
 
 def load_oracle(path):
     """ORACLE[say] = [(key or None, actions)]: like bench.rs, a variant
     `atrium[key]:` is used when the Vault's schema has that key."""
+    global SKILLS
+    SKILLS = os.path.join(os.path.dirname(path), "skills")
     say = None
     for line in open(path, encoding="utf-8"):
         line = line.strip()
@@ -84,10 +87,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         acts = pick(ORACLE[said], body.get("system", "")) if said in ORACLE else None
         if acts is not None and done < len(acts) and not acts[done].startswith(("unsupported", "undo", "@")):
             program = acts[done]
-            name = "vault_change" if program.split(" ")[0] in ("update", "delete", "create", "append", "export") else "vault_query"
+            if program.startswith("skill "):
+                # A Weft skill, kept in bench/skills/NAME.weft.
+                name = "run_skill"
+                with open(os.path.join(SKILLS, program[6:].strip() + ".weft"), encoding="utf-8") as f:
+                    raw = json.dumps({"source": f.read()})
+            else:
+                name = "vault_change" if program.split(" ")[0] in ("update", "delete", "create", "append", "export") else "vault_query"
+                raw = json.dumps({"program": program})
             event("content_block_start", {"index": 1, "content_block": {"type": "tool_use", "id": f"toolu_mock{len(msgs)}",
                                                                          "name": name, "input": {}}})
-            raw = json.dumps({"program": program})
             for i in range(0, len(raw), 24):
                 event("content_block_delta", {"index": 1, "delta": {"type": "input_json_delta", "partial_json": raw[i:i + 24]}})
             event("content_block_stop", {"index": 1})

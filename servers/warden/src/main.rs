@@ -392,6 +392,7 @@ impl Warden {
             }
             msg::TOOL => {
                 let input = web::json::parse(&r.string(msg::INPUT)).unwrap_or(web::json::Value::Null);
+                self.desk.active().today = shell::weft::date::iso((now / 86_400) as i64);
                 let out = shell::tools::run(self.desk.active(), &mut RemoteStore(&mut self.vault), &r.string(msg::NAME), &input, now);
                 if let Some(p) = input.str("program") {
                     self.desk.note_program(p, matches!(out, Outcome::Shown(_)));

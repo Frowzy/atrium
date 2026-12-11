@@ -5,18 +5,18 @@
 Import strategies:
 - **v1 heuristics**: 500 files in 24 ms → 135 receipts, 120 photos, 115 documents, 110 notes, 20 pdfs.
 - **v2 tolerant heuristics**: 500 files in 29 ms → 200 receipts, 120 photos, 110 notes, 50 documents, 20 statements.
-- **oracle enrichment (ceiling)**: 500 files in 28 ms → 220 receipts, 120 notes, 100 photos, 40 documents, 20 statements.
+- **oracle enrichment (ceiling)**: 500 files in 30 ms → 220 receipts, 120 notes, 100 photos, 40 documents, 20 statements.
 
 ## Summary
 
 | | tasks done right | median time (s) | mean steps | mean keystrokes | model calls | Seal prompts | undo restores exactly |
 |---|---|---|---|---|---|---|---|
 | Folder-and-apps baseline (modelled) | 40/60 (0 unsupported) | 31.6 | 26.7 | 107 | — | — | n/a |
-| Atrium, v1 heuristics | 28/60 (11 unsupported) | 16.3 | 1.4 | 38 | 48 | 3 | 10/10 |
-| Atrium, v2 tolerant heuristics | 34/60 (11 unsupported) | 16.3 | 1.4 | 38 | 48 | 3 | 10/10 |
-| Atrium, oracle enrichment (ceiling) | 48/60 (10 unsupported) | 16.3 | 1.4 | 38 | 49 | 3 | 10/10 |
+| Atrium, v1 heuristics | 29/60 (8 unsupported) | 16.6 | 1.3 | 40 | 52 | 3 | 13/13 |
+| Atrium, v2 tolerant heuristics | 35/60 (8 unsupported) | 16.6 | 1.3 | 40 | 52 | 3 | 13/13 |
+| Atrium, oracle enrichment (ceiling) | 51/60 (7 unsupported) | 16.6 | 1.3 | 40 | 53 | 3 | 13/13 |
 
-Atrium, v1 heuristics: 8 of 49 supported tasks were answered on the machine with no model call (Reflex, lenses, the editor, the timeline).
+Atrium, v1 heuristics: 8 of 52 supported tasks were answered on the machine with no model call (Reflex, lenses, the editor, the timeline).
 
 ### Done right, by category
 
@@ -24,7 +24,7 @@ Atrium, v1 heuristics: 8 of 49 supported tasks were answered on the machine with
 |---|---|---|---|---|---|
 | aggregate | 8 | 4 | 0 | 2 | 7 |
 | app | 3 | 3 | 0 | 0 | 0 |
-| compute | 3 | 1 | 0 | 0 | 0 |
+| compute | 3 | 1 | 1 | 1 | 3 |
 | find | 8 | 8 | 8 | 8 | 8 |
 | gather | 10 | 4 | 4 | 7 | 10 |
 | lens | 3 | 2 | 2 | 2 | 3 |
@@ -38,16 +38,16 @@ Atrium, v1 heuristics: 8 of 49 supported tasks were answered on the machine with
 
 ### What went back to the model
 
-Across all read programs (first import strategy), tool results totalled **7.3 KB** of summaries; returning every selected row as JSON, as a conventional function-call API would, totals **161.7 KB** (22× more).
+Across all read programs (first import strategy), tool results totalled **7.8 KB** of summaries; returning every selected row as JSON, as a conventional function-call API would, totals **164.6 KB** (21× more).
 
 ### Latency sensitivity (median seconds, tasks both sides support)
 
 | model latency per call | baseline | Atrium (v1 heuristics) |
 |---|---|---|
-| 1.0 s | 31.6 | 14.2 |
-| 3.0 s | 31.6 | 16.3 |
-| 6.0 s | 31.6 | 19.3 |
-| 10.0 s | 31.6 | 23.3 |
+| 1.0 s | 40.4 | 14.3 |
+| 3.0 s | 40.4 | 16.6 |
+| 6.0 s | 40.4 | 19.6 |
+| 10.0 s | 40.4 | 23.6 |
 
 ## Per task
 
@@ -104,9 +104,9 @@ Across all read programs (first import strategy), tool results totalled **7.3 KB
 | R03 reflex | receipts for taxis this year | ✓ 100%/100% 51 15 | ✗ 89%/89% 14 | ✓ 100%/100% 14 | ✓ 100%/100% 14 |
 | E01 share | put the 2025 receipts on my USB stick for the accountant | ✗ 100%/75% 177 107 | ✗ 88%/59% 24 | ✗ 100%/93% 24 | ✓ 100%/100% 24 |
 | E02 share | e-mail the April 2026 statement to my accountant | ✓ 100%/100% 31 7 | — no e-mail yet (M3.6: connectors, with each call through the broker) | — no e-mail yet (M3.6: connectors, with each call through the broker) | — no e-mail yet (M3.6: connectors, with each call through the broker) |
-| C01 compute | turn the workout logs in my notes into habit entries | ✓ 100%/100% 183 21 | — needs Weft (M3.2): parsing note text into objects | — needs Weft (M3.2): parsing note text into objects | — needs Weft (M3.2): parsing note text into objects |
-| C02 compute | add the dollar amount to each Lisbon trip receipt, at 1.08 dollars to the euro | ✗ 100%/31% 96 16 | — needs Weft (M3.2): arithmetic on each item's values | — needs Weft (M3.2): arithmetic on each item's values | — needs Weft (M3.2): arithmetic on each item's values |
-| C03 compute | flag receipts that cost more than twice the usual at that merchant as unusual | ✗ 100%/67% 771 256 | — needs Weft (M3.2): a per-merchant average, then a rule per receipt | — needs Weft (M3.2): a per-merchant average, then a rule per receipt | — needs Weft (M3.2): a per-merchant average, then a rule per receipt |
+| C01 compute | turn the workout logs in my notes into habit entries | ✓ 100%/100% 183 21 | ✓ 100%/100% 21 ↺ | ✓ 100%/100% 21 ↺ | ✓ 100%/100% 21 ↺ |
+| C02 compute | add the dollar amount to each Lisbon trip receipt, at 1.08 dollars to the euro | ✗ 100%/31% 96 16 | ✗ 86%/75% 31 ↺ | ✗ 100%/94% 31 ↺ | ✓ 100%/100% 31 ↺ |
+| C03 compute | flag receipts that cost more than twice the usual at that merchant as unusual | ✗ 100%/67% 771 256 | ✗ 43%/50% 28 ↺ | ✗ 71%/83% 28 ↺ | ✓ 100%/100% 28 ↺ |
 | P01 app | make me a habit tracker | ✓ 100%/100% 14 5 | — needs apps (M3.3) | — needs apps (M3.3) | — needs apps (M3.3) |
 | P02 app | (the person uses the habit tracker's "log" action: workout, 5 km run) | ✓ 100%/100% 19 5 | — needs apps (M3.3): @app Habits log name=workout detail="5 km run" | — needs apps (M3.3): @app Habits log name=workout detail="5 km run" | — needs apps (M3.3): @app Habits log name=workout detail="5 km run" |
 | P03 app | add a streak counter to my habit tracker | ✓ 100%/100% 4 1 | — needs apps (M3.3) | — needs apps (M3.3) | — needs apps (M3.3) |

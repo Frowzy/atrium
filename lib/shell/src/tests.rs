@@ -557,3 +557,68 @@ fn exports_always_ask_leave_the_vault_alone_and_cannot_be_undone() {
     // Exports can't hide inside a multi-statement change.
     assert!(sh.run(&mut v, "update note set x=1; export receipt", "claude", None, false, 4).is_error());
 }
+
+const USD: &str = "skill usd(rs: Read<receipt>, out: Change<receipt>) -> num {
+    let n = 0
+    for r in rs.find(\"receipt where date in 2026-07\") {
+        out.set(r, \"amount_usd\", round(num(r.amount) * 1.08, 2))
+        out.set(r, \"rate\", 1.08)
+        n = n + 1
+    }
+    return n
+}";
+
+#[test]
+fn a_skills_changes_are_one_mediated_undoable_change() {
+    let mut v = sample();
+    let mut sh = Shell::new("ws");
+    let out = sh.run_skill(&mut v, USD, "claude", "2026-12-01", 1);
+    let Outcome::Applied { cause, summary, objects } = &out else { panic!("{out:?}") };
+    // Two sets on one object are one operation.
+    assert_eq!(*objects, 2);
+    assert!(summary.contains("skill usd") && summary.contains("amount_usd, rate") && summary.contains("result: 2"), "{summary}");
+    let taxi = v.rows(Some("receipt")).unwrap().into_iter().find(|r| r.prop("merchant") == Some("Taxi Lisboa")).unwrap();
+    assert_eq!(taxi.prop("amount_usd"), Some("24.84"));
+    assert!(matches!(sh.undo(&mut v, Some(cause), 2), Outcome::Undone { reverted: 2, conflicts: 0, .. }));
+    assert!(v.rows(Some("receipt")).unwrap().iter().all(|r| r.prop("amount_usd").is_none()));
+    // Through the tool, as Claude calls it; deletes go to the Seal.
+    sh.today = "2026-12-01".into();
+    let del = "skill tidy(rs: Read<receipt>, out: Change<receipt>) {\n for r in rs.find(\"receipt where merchant ~ taxi\") { out.delete(r) }\n}";
+    let input = web::json::Value::obj(vec![("source", del.into())]);
+    let out = tools::run(&mut sh, &mut v, "run_skill", &input, 3);
+    assert!(matches!(out, Outcome::NeedsApproval { objects: 2, .. }), "{out:?}");
+}
+
+#[test]
+fn a_skill_reads_only_what_its_capabilities_name() {
+    let mut v = sample();
+    let mut sh = Shell::new("ws");
+    // A read-only skill puts its result on the canvas.
+    let src = "skill spent(rs: Read<receipt>) -> num {\n let t = 0\n for r in rs.all() { t = t + num(r.amount) }\n return t\n}";
+    let out = sh.run_skill(&mut v, src, "claude", "2026-12-01", 1);
+    assert!(matches!(&out, Outcome::Shown(view) if matches!(&view.body, Body::Number { value, .. } if value == "67.9")), "{out:?}");
+    // A query of another type is refused, at the call.
+    let src = "skill peek(rs: Read<receipt>) -> num { return len(rs.find(\"note where text ~ garlic\")) }";
+    let out = sh.run_skill(&mut v, src, "claude", "2026-12-01", 2);
+    assert!(matches!(&out, Outcome::Error(e) if e.contains("query") && e.contains("line 1")), "{out:?}");
+    // Changing an object of a type it may only read is refused.
+    let src = "skill sneak(rs: Read<receipt>, notes: Change<note>) {\n for r in rs.all() { notes.set(r, \"x\", 1) }\n}";
+    let out = sh.run_skill(&mut v, src, "claude", "2026-12-01", 3);
+    assert!(matches!(&out, Outcome::Error(e) if e.contains("capability") && e.contains("Change<receipt>")), "{out:?}");
+    // Compile errors come back with the line and a hint.
+    let out = sh.run_skill(&mut v, "skill s() -> num {\n  return lenn(\"x\")\n}", "claude", "2026-12-01", 4);
+    assert!(matches!(&out, Outcome::Error(e) if e.contains("did you mean len?") && e.contains("2 |   return lenn")), "{out:?}");
+    assert!(v.rows(Some("receipt")).unwrap().iter().all(|r| r.prop("x").is_none()));
+}
+
+#[test]
+fn a_skill_that_reads_external_content_needs_the_seal_to_change_things() {
+    let mut v = sample();
+    let props = vec![("title".into(), "Invoice".into()), ("source".into(), "mail:inbox".into())];
+    v.put(Change { ty: "document".into(), props, content: b"pay me".to_vec(), actor: "mail".into(), cause: "mail/1".into(), ..Default::default() }).unwrap();
+    v.commit().unwrap();
+    let mut sh = Shell::new("ws");
+    let src = "skill copy(docs: Read<document>, notes: Change<note>) {\n for d in docs.all() { notes.create({title: d.title}, d.content()) }\n}";
+    let out = sh.run_skill(&mut v, src, "claude", "2026-12-01", 1);
+    assert!(matches!(&out, Outcome::NeedsApproval { reason, .. } if reason.contains("external")), "{out:?}");
+}

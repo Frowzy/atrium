@@ -466,7 +466,7 @@ base: search "statement 2026-04"; pick; mail
 
 [C01] compute
 say: turn the workout logs in my notes into habit entries
-atrium: unsupported: needs Weft (M3.2): parsing note text into objects
+atrium: skill C01
 truth: note where topic = Workout
 score: exists habit where name = workout = 42
 score: sum habit where name = workout : km = 270
@@ -475,7 +475,7 @@ base: search "workout log"; open; app; create 420
 
 [C02] compute
 say: add the dollar amount to each Lisbon trip receipt, at 1.08 dollars to the euro
-atrium: unsupported: needs Weft (M3.2): arithmetic on each item's values
+atrium: photo where path ~ lisbon | list taken ;; skill C02
 truth: receipt where trip = Lisbon and missing dup_of
 score: state receipt where has amount_usd
 score: values receipt where has amount_usd : amount_usd = amount * 1.08
@@ -484,7 +484,7 @@ base: search lisboa; names; sheet date, amount; edit 160
 
 [C03] compute
 say: flag receipts that cost more than twice the usual at that merchant as unusual
-atrium: unsupported: needs Weft (M3.2): a per-merchant average, then a rule per receipt
+atrium: skill C03
 truth: receipt where path ~ "Airline TAP (163)|Museumsinsel Berlin 64|Hardware Depot 25|Pastelaria Belém 147|Surf Rental 94"
 score: state receipt where flag = unusual
 recover: yes

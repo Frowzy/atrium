@@ -162,6 +162,13 @@ fn parse_actions(s: &str) -> Vec<Action> {
                 Action::Scrub(n.trim().parse().unwrap_or(1))
             } else if let Some(t) = a.strip_prefix("@say ") {
                 Action::Say(t.trim().into())
+            } else if let Some(name) = a.strip_prefix("skill ") {
+                // A Weft skill: its source, from bench/skills/NAME.weft.
+                let path = crate::root().join("bench/skills").join(format!("{}.weft", name.trim()));
+                match fs::read_to_string(&path) {
+                    Ok(src) => Action::Program(src),
+                    Err(e) => Action::Unsupported(format!("missing skill {}: {e}", path.display())),
+                }
             } else {
                 Action::Program(a.into())
             }
@@ -324,6 +331,14 @@ fn pick(variants: &[(Option<String>, Vec<Action>)], v: &mut SimVault) -> Vec<Act
         .unwrap_or_default()
 }
 
+/// The benchmark's today (see bench/tasks.txt).
+const TODAY: &str = "2026-12-01";
+
+/// A Weft skill's source rather than a query program.
+fn is_skill(p: &str) -> bool {
+    p.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("//")).is_some_and(|l| l.starts_with("skill ") || l.starts_with("fn "))
+}
+
 /// One of Claude's tool calls, as the broker runs it.
 /// The chord: approve what's pending, and (as the broker does) perform any
 /// approved export, here onto an imaginary stick. Returns the final outcome
@@ -346,6 +361,11 @@ fn approve(desk: &mut Desk, v: &mut SimVault) -> (Outcome, Vec<String>) {
 }
 
 fn tool(desk: &mut Desk, v: &mut SimVault, p: &str) -> Outcome {
+    desk.active().today = String::from(TODAY);
+    if is_skill(p) {
+        let input = web::json::Value::obj(vec![("source", p.into())]);
+        return shell::tools::run(desk.active(), v, "run_skill", &input, 10);
+    }
     let is_write = shell::query::parse_many(p).is_ok_and(|q| q[0].write.is_some());
     let input = web::json::Value::obj(vec![("program", p.into())]);
     let out = shell::tools::run(desk.active(), v, if is_write { "vault_change" } else { "vault_query" }, &input, 10);

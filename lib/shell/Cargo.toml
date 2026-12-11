@@ -11,3 +11,4 @@ bench = false
 web = { path = "../web" }
 vault = { path = "../vault" }
 proto = { path = "../proto" }
+weft = { path = "../weft" }

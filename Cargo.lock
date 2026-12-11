@@ -160,6 +160,7 @@ dependencies = [
  "proto",
  "vault",
  "web",
+ "weft",
 ]
 
 [[package]]
@@ -240,6 +241,10 @@ dependencies = [
 
 [[package]]
 name = "web"
+version = "0.1.0"
+
+[[package]]
+name = "weft"
 version = "0.1.0"
 
 [[package]]

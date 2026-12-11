@@ -16,10 +16,14 @@ pub mod diff;
 pub mod editor;
 pub mod query;
 pub mod reflex;
+pub mod skill;
 pub mod tools;
 pub mod vaultstore;
 pub mod view;
 pub mod wire;
+
+/// Weft, for whoever runs skills (the broker, the simulator).
+pub use weft;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -232,6 +236,8 @@ pub struct Shell {
     /// Approved external effects waiting to be performed by the broker
     /// (which then reports back with [`Shell::sent`]).
     pub outbox: Vec<Outbound>,
+    /// Today's date ("YYYY-MM-DD"), as skills see it; set by whoever owns the clock.
+    pub today: String,
     pending: Option<Pending>,
     seq: u32,
 }
@@ -247,6 +253,7 @@ impl Shell {
             editing: None,
             scrub: None,
             outbox: Vec::new(),
+            today: String::new(),
             pending: None,
             seq: 0,
         }
@@ -393,7 +400,12 @@ impl Shell {
                 Err(e) => return Outcome::Error(e),
             }
         };
-        let types: Vec<&str> = cs.types(&rows);
+        self.decide(store, cs, &rows, agent, tainted, time)
+    }
+
+    /// Mediates a planned changeset: applies it, holds it for the Seal, or refuses it.
+    fn decide(&mut self, store: &mut dyn Store, cs: Changeset, rows: &[Row], agent: &str, tainted: bool, time: u64) -> Outcome {
+        let types: Vec<&str> = cs.types(rows);
         let tainted = tainted || self.tainted;
         let decision = if cs.exports() > 0 {
             // Anything leaving the machine always goes through the Seal.

@@ -1,0 +1,25 @@
+// "The usual" at a merchant is its average receipt (duplicates counted once);
+// flag every receipt, copies included, above twice that.
+skill flag_unusual(receipts: Read<receipt>, out: Change<receipt>) -> num {
+    let totals: map<num> = map()
+    let counts: map<num> = map()
+    for r in receipts.find("receipt where has amount and missing duplicate_of") {
+        if is_num(r.amount) {
+            if not has(totals, r.merchant) {
+                totals[r.merchant] = 0
+                counts[r.merchant] = 0
+            }
+            totals[r.merchant] = totals[r.merchant] + num(r.amount)
+            counts[r.merchant] = counts[r.merchant] + 1
+        }
+    }
+    let n = 0
+    for r in receipts.find("receipt where has amount") {
+        let m = r.merchant
+        if has(counts, m) and counts[m] >= 3 and is_num(r.amount) and num(r.amount) > 2 * totals[m] / counts[m] {
+            out.set(r, "flag", "unusual")
+            n = n + 1
+        }
+    }
+    return n
+}

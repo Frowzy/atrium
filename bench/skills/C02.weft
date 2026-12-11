@@ -1,0 +1,20 @@
+// The Lisbon trip was 10-19 July 2026 (from its photos). Its receipts are the
+// ones in those days from merchants never seen at any other time; that leaves
+// out the usual bakery and pharmacy at home. Dollars at 1.08 to the euro.
+skill lisbon_usd(receipts: Read<receipt>, out: Change<receipt>) -> num {
+    let all = receipts.find("receipt where has amount and missing duplicate_of")
+    let elsewhere: map<bool> = map()
+    for r in all {
+        if r.date < "2026-07-10" or r.date > "2026-07-19" {
+            elsewhere[r.merchant] = true
+        }
+    }
+    let n = 0
+    for r in all {
+        if r.date >= "2026-07-10" and r.date <= "2026-07-19" and not has(elsewhere, r.merchant) and is_num(r.amount) {
+            out.set(r, "amount_usd", round(num(r.amount) * 1.08, 2))
+            n = n + 1
+        }
+    }
+    return n
+}
