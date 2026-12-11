@@ -125,6 +125,10 @@ enum Score {
     Exported,
     /// Some table cell of the final view equals this text.
     Cell(String),
+    /// (program, key, n): the key's values over the program's results add up to n.
+    Sum(String, String, f64),
+    /// (program, target, source, factor): on every result, target = source × factor (to the cent).
+    Values(String, String, String, f64),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -215,6 +219,19 @@ fn parse_tasks(text: &str) -> Result<Vec<Task>, String> {
                     "rows" => Score::Rows(arg.trim().parse().map_err(|_| format!("line {}: rows N", n + 1))?),
                     "cell" => Score::Cell(arg.trim().into()),
                     "exported" => Score::Exported,
+                    "sum" => {
+                        let bad = || format!("line {}: sum PROGRAM : KEY = N", n + 1);
+                        let (prog, rest) = arg.rsplit_once(" : ").ok_or_else(bad)?;
+                        let (key, total) = rest.split_once(" = ").ok_or_else(bad)?;
+                        Score::Sum(prog.trim().into(), key.trim().into(), total.trim().parse().map_err(|_| bad())?)
+                    }
+                    "values" => {
+                        let bad = || format!("line {}: values PROGRAM : TARGET = SOURCE * FACTOR", n + 1);
+                        let (prog, rest) = arg.rsplit_once(" : ").ok_or_else(bad)?;
+                        let (target, expr) = rest.split_once(" = ").ok_or_else(bad)?;
+                        let (source, factor) = expr.split_once(" * ").ok_or_else(bad)?;
+                        Score::Values(prog.trim().into(), target.trim().into(), source.trim().into(), factor.trim().parse().map_err(|_| bad())?)
+                    }
                     other => return Err(format!("line {}: unknown score {other}", n + 1)),
                 });
             }
@@ -563,6 +580,28 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
             Score::Cell(text) => {
                 ok &= last_view.as_ref().is_some_and(|view| matches!(&view.body, Body::Table { rows, .. } if rows.iter().flatten().any(|c| c == text)))
             }
+            Score::Sum(prog, key, want_total) => {
+                let (_, rows) = select_paths(&mut v, prog).unwrap_or_default();
+                let total: f64 = rows.iter().filter_map(|r| r.get(key)?.parse::<f64>().ok()).sum();
+                if (total - want_total).abs() >= 0.005 {
+                    ok = false;
+                    run.note = format!("{key} adds up to {total}, truth {want_total}");
+                }
+            }
+            Score::Values(prog, target, source, factor) => {
+                let (_, rows) = select_paths(&mut v, prog).unwrap_or_default();
+                let wrong = rows
+                    .iter()
+                    .filter(|r| {
+                        let (Some(t), Some(s)) = (r.get(target).and_then(|x| x.parse::<f64>().ok()), r.get(source).and_then(|x| x.parse::<f64>().ok())) else { return true };
+                        (t - (s * factor * 100.0).round() / 100.0).abs() >= 0.005
+                    })
+                    .count();
+                if wrong > 0 {
+                    ok = false;
+                    run.note = format!("{wrong} of {} have the wrong {target}", rows.len());
+                }
+            }
         }
     }
     run.ok = ok;
@@ -852,7 +891,7 @@ fn run_baseline(task: &Task, rows: &[Row], want: &HashSet<String>, truth: &HashM
                 ok &= err < 0.005;
             }
             Score::Count => ok &= b.counted == Some(want.len()),
-            Score::Content(..) | Score::Exists(..) => ok &= b.write_secs > 0.0 && (!b.selected || r >= 0.999),
+            Score::Content(..) | Score::Exists(..) | Score::Sum(..) | Score::Values(..) => ok &= b.write_secs > 0.0 && (!b.selected || r >= 0.999),
             // Reading a sheet the person keeps by hand: modelled as success.
             Score::Rows(_) | Score::Cell(_) => {}
             Score::Exported => ok &= r >= 0.999,

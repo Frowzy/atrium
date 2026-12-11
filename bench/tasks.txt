@@ -1,4 +1,4 @@
-# Atrium benchmark tasks: 40 realistic tasks over the 500-file corpus.
+# Atrium benchmark tasks: realistic tasks over the 500-file corpus.
 #
 # Each task:
 #   [ID] category
@@ -14,7 +14,9 @@
 #   score:   set | total amount | count | open | state PROGRAM |
 #            content PROGRAM ~ "TEXT" | exists PROGRAM = N (or > N) |
 #            rows N (the final view shows N objects) | cell TEXT (a table
-#            cell equals TEXT)                              (all must pass)
+#            cell equals TEXT) | sum PROGRAM : KEY = N (KEY adds up to N) |
+#            values PROGRAM : TARGET = SOURCE * F (on each result, to the
+#            cent)                                          (all must pass)
 #   base:    the folder-and-apps strategy, modelled with KLM-GOMS (bench.rs):
 #            go DIR[, DIR/*] · search TERM (name + content, like Spotlight) ·
 #            filter-name W · scan · names · thumbs · open · pick · sheet FIELDS ·
@@ -455,7 +457,87 @@ base: go Receipts/2025/*; names; export
 
 [E02] share
 say: e-mail the April 2026 statement to my accountant
-atrium: unsupported: no e-mail in M1 (needs connectors and the Seal's external class)
+atrium: unsupported: no e-mail yet (M3.6: connectors, with each call through the broker)
 truth: statement where date = 2026-04
 score: set
 base: search "statement 2026-04"; pick; mail
+
+## Compute (M3: Weft, logic the query language can't express)
+
+[C01] compute
+say: turn the workout logs in my notes into habit entries
+atrium: unsupported: needs Weft (M3.2): parsing note text into objects
+truth: note where topic = Workout
+score: exists habit where name = workout = 42
+score: sum habit where name = workout : km = 270
+recover: yes
+base: search "workout log"; open; app; create 420
+
+[C02] compute
+say: add the dollar amount to each Lisbon trip receipt, at 1.08 dollars to the euro
+atrium: unsupported: needs Weft (M3.2): arithmetic on each item's values
+truth: receipt where trip = Lisbon and missing dup_of
+score: state receipt where has amount_usd
+score: values receipt where has amount_usd : amount_usd = amount * 1.08
+recover: yes
+base: search lisboa; names; sheet date, amount; edit 160
+
+[C03] compute
+say: flag receipts that cost more than twice the usual at that merchant as unusual
+atrium: unsupported: needs Weft (M3.2): a per-merchant average, then a rule per receipt
+truth: receipt where path ~ "Airline TAP (163)|Museumsinsel Berlin 64|Hardware Depot 25|Pastelaria Belém 147|Surf Rental 94"
+score: state receipt where flag = unusual
+recover: yes
+base: go Receipts/2025/*, Receipts/2026/*; open; sheet merchant, amount; group; scan; tag
+
+## Apps (M3: kept views with their own actions)
+
+[P01] app
+say: make me a habit tracker
+atrium: unsupported: needs apps (M3.3)
+truth: habit
+score: exists app where title ~ habit = 1
+base: app; create 12
+
+[P02] app
+say: (the person uses the habit tracker's "log" action: workout, 5 km run)
+setup: create habit set name=workout, date=2026-11-30, detail="cycle 20 km"
+atrium: unsupported: needs apps (M3.3): @app Habits log name=workout detail="5 km run"
+truth: habit
+score: exists habit where date = 2026-12-01 = 1
+recover: yes
+base: app; create 30
+
+[P03] app
+say: add a streak counter to my habit tracker
+setup: create habit set name=workout, date=2026-11-29, detail="run 5 km"
+setup: create habit set name=workout, date=2026-11-30, detail="cycle 20 km"
+atrium: unsupported: needs apps (M3.3)
+truth: habit
+score: cell 2 days
+base: app; scan
+
+## Tasks (M3: work on a schedule, with a budget and a grant)
+
+[S01] schedule
+say: every Monday morning, file the previous week's taxi receipts under transport
+setup: create receipt set merchant="Taxi Lisboa", date=2026-12-02, amount=14.20
+atrium: unsupported: needs Tasks (M3.4): @clock 2026-12-07T09:00
+truth: receipt where merchant ~ taxi and date = 2026-12-02
+score: exists receipt where merchant ~ taxi and date = 2026-12-02 and category = transport = 1
+base: go Receipts/2026/*; filter-name taxi; scan; edit 9
+
+[S02] schedule
+say: show me what's scheduled
+atrium: unsupported: needs Tasks (M3.4)
+truth: receipt where merchant ~ taxi and date = 2026-12-02
+score: rows 1
+base: app; scan
+
+[S03] schedule
+say: stop filing taxi receipts automatically
+setup: create receipt set merchant="Taxi Lisboa", date=2026-12-09, amount=9.80
+atrium: unsupported: needs Tasks (M3.4): @clock 2026-12-14T09:00
+truth: receipt where merchant ~ taxi and date = 2026-12-09
+score: exists receipt where date = 2026-12-09 and category = transport = 0
+base: app; edit 6
