@@ -21,7 +21,8 @@
 //! ```
 //!
 //! This crate is the reference: lexer, parser, type checker and a
-//! tree-walking interpreter. A native backend (M3.5) is tested against it.
+//! tree-walking interpreter, the meaning of the language; `native` compiles
+//! to x86-64 and is tested against it.
 #![no_std]
 
 extern crate alloc;
@@ -30,6 +31,8 @@ pub mod ast;
 mod check;
 pub mod date;
 mod lex;
+#[cfg(target_arch = "x86_64")]
+pub mod native;
 pub mod num;
 mod parse;
 mod run;
@@ -123,6 +126,8 @@ impl Default for Limits {
 /// A checked program and what it needs.
 pub struct Skill {
     pub prog: Program,
+    /// Each expression's type (see check::Types), for the native compiler.
+    pub(crate) types: check::Types,
 }
 
 impl Skill {
@@ -141,8 +146,8 @@ impl Skill {
 /// Parses and type-checks.
 pub fn compile(src: &str) -> Result<Skill, Error> {
     let prog = parse::parse(lex::lex(src)?)?;
-    check::check(&prog)?;
-    Ok(Skill { prog })
+    let types = check::check(&prog)?;
+    Ok(Skill { prog, types })
 }
 
 /// What a run produced.

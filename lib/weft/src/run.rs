@@ -64,7 +64,7 @@ enum Flow {
 pub struct Machine<'a> {
     prog: &'a Program,
     host: &'a mut dyn Host,
-    fuel: u64,
+    pub(crate) fuel: u64,
     alloc_left: usize,
     depth: usize,
     pub writes: Vec<Write>,
@@ -73,7 +73,7 @@ pub struct Machine<'a> {
     pub fuel_used: u64,
 }
 
-fn rt(pos: Pos, msg: &str, hint: &str) -> Error {
+pub(crate) fn rt(pos: Pos, msg: &str, hint: &str) -> Error {
     Error::new(pos, "runtime", msg, hint)
 }
 
@@ -84,7 +84,7 @@ impl<'a> Machine<'a> {
         Machine { prog, host, fuel: limits.fuel, alloc_left: limits.alloc, depth: 0, writes: Vec::new(), read: Vec::new(), fuel_used: 0 }
     }
 
-    fn burn(&mut self, n: u64, pos: Pos) -> R<()> {
+    pub(crate) fn burn(&mut self, n: u64, pos: Pos) -> R<()> {
         if self.fuel < n {
             return Err(Error::new(pos, "fuel", "the skill ran out of fuel", "it may loop forever, or do far more work than needed"));
         }
@@ -92,7 +92,7 @@ impl<'a> Machine<'a> {
         self.fuel_used += n;
         Ok(())
     }
-    fn alloc(&mut self, bytes: usize, pos: Pos) -> R<()> {
+    pub(crate) fn alloc(&mut self, bytes: usize, pos: Pos) -> R<()> {
         if self.alloc_left < bytes {
             return Err(Error::new(pos, "memory", "the skill used too much memory", "build smaller lists or texts"));
         }
@@ -231,11 +231,11 @@ impl<'a> Machine<'a> {
             _ => unreachable!("checked"),
         }
     }
-    fn text(&mut self, s: String, pos: Pos) -> R<Value> {
+    pub(crate) fn text(&mut self, s: String, pos: Pos) -> R<Value> {
         self.alloc(s.len(), pos)?;
         Ok(Value::Text(s))
     }
-    fn list(&mut self, xs: Vec<Value>, pos: Pos) -> R<Value> {
+    pub(crate) fn list(&mut self, xs: Vec<Value>, pos: Pos) -> R<Value> {
         self.alloc(16 * xs.len(), pos)?;
         self.burn(xs.len() as u64 / 8, pos)?;
         Ok(Value::List(xs))
@@ -276,45 +276,7 @@ impl<'a> Machine<'a> {
                     return Ok(Value::Bool(self.boolean(l, env)? || self.boolean(r, env)?));
                 }
                 let (a, b) = (self.expr(l, env)?, self.expr(r, env)?);
-                let big = || rt(pos, "number too large", "");
-                match (*op, a, b) {
-                    ("==", a, b) => Value::Bool(a == b),
-                    ("!=", a, b) => Value::Bool(a != b),
-                    (o @ ("<" | "<=" | ">" | ">="), a, b) => {
-                        let ord = match (a, b) {
-                            (Value::Num(x), Value::Num(y)) => x.cmp(&y),
-                            (Value::Text(x), Value::Text(y)) => x.cmp(&y),
-                            _ => unreachable!("checked"),
-                        };
-                        Value::Bool(match o {
-                            "<" => ord.is_lt(),
-                            "<=" => ord.is_le(),
-                            ">" => ord.is_gt(),
-                            _ => ord.is_ge(),
-                        })
-                    }
-                    ("+", Value::Text(x), Value::Text(y)) => self.text(x + &y, pos)?,
-                    ("+", Value::List(mut x), Value::List(y)) => {
-                        x.extend(y);
-                        self.list(x, pos)?
-                    }
-                    ("+", Value::Num(x), Value::Num(y)) => Value::Num(x.checked_add(y).ok_or_else(big)?),
-                    ("-", Value::Num(x), Value::Num(y)) => Value::Num(x.checked_sub(y).ok_or_else(big)?),
-                    ("*", Value::Num(x), Value::Num(y)) => Value::Num(num::mul(x, y).ok_or_else(big)?),
-                    ("/", Value::Num(x), Value::Num(y)) => {
-                        if y == 0 {
-                            return Err(rt(pos, "division by zero", "check the divisor first: if n > 0 { ... }"));
-                        }
-                        Value::Num(num::div(x, y).ok_or_else(big)?)
-                    }
-                    ("%", Value::Num(x), Value::Num(y)) => {
-                        if y == 0 {
-                            return Err(rt(pos, "division by zero", ""));
-                        }
-                        Value::Num(x % y)
-                    }
-                    _ => unreachable!("checked"),
-                }
+                self.binary(op, a, b, pos)?
             }
             ExprKind::Index(base, idx) => match (self.expr(base, env)?, self.expr(idx, env)?) {
                 (Value::List(xs), Value::Num(k)) => {
@@ -350,12 +312,70 @@ impl<'a> Machine<'a> {
         })
     }
 
+    /// A binary operator (not and/or) on evaluated values.
+    pub(crate) fn binary(&mut self, op: &str, a: Value, b: Value, pos: Pos) -> R<Value> {
+        let big = || rt(pos, "number too large", "");
+        Ok(match (op, a, b) {
+            ("==", a, b) => Value::Bool(a == b),
+            ("!=", a, b) => Value::Bool(a != b),
+            (o @ ("<" | "<=" | ">" | ">="), a, b) => {
+                let ord = match (a, b) {
+                    (Value::Num(x), Value::Num(y)) => x.cmp(&y),
+                    (Value::Text(x), Value::Text(y)) => x.cmp(&y),
+                    _ => unreachable!("checked"),
+                };
+                Value::Bool(match o {
+                    "<" => ord.is_lt(),
+                    "<=" => ord.is_le(),
+                    ">" => ord.is_gt(),
+                    _ => ord.is_ge(),
+                })
+            }
+            ("+", Value::Text(x), Value::Text(y)) => self.text(x + &y, pos)?,
+            ("+", Value::List(mut x), Value::List(y)) => {
+                x.extend(y);
+                self.list(x, pos)?
+            }
+            ("+", Value::Num(x), Value::Num(y)) => Value::Num(x.checked_add(y).ok_or_else(big)?),
+            ("-", Value::Num(x), Value::Num(y)) => Value::Num(x.checked_sub(y).ok_or_else(big)?),
+            ("*", Value::Num(x), Value::Num(y)) => Value::Num(num::mul(x, y).ok_or_else(big)?),
+            ("/", Value::Num(x), Value::Num(y)) => {
+                if y == 0 {
+                    return Err(rt(pos, "division by zero", "check the divisor first: if n > 0 { ... }"));
+                }
+                Value::Num(num::div(x, y).ok_or_else(big)?)
+            }
+            ("%", Value::Num(x), Value::Num(y)) => {
+                if y == 0 {
+                    return Err(rt(pos, "division by zero", ""));
+                }
+                Value::Num(x.checked_rem(y).ok_or_else(big)?)
+            }
+            _ => unreachable!("checked"),
+        })
+    }
+
     fn method(&mut self, pos: Pos, base: &'a Expr, name: &str, args: &'a [Expr], env: &mut Vec<Vec<(String, Value)>>) -> R<Value> {
         let b = self.expr(base, env)?;
         let mut vals = Vec::new();
         for a in args {
             vals.push(self.expr(a, env)?);
         }
+        if let Value::List(_) = b {
+            let ExprKind::Var(var) = &base.kind else { unreachable!("checked") };
+            self.alloc(16, pos)?;
+            if let Value::List(xs) = Self::var(env, var) {
+                xs.push(vals.pop().unwrap());
+            }
+            return Ok(Value::Void);
+        }
+        let qpos = args.first().map_or(pos, |a| a.pos);
+        self.method_vals(pos, qpos, b, name, vals)
+    }
+
+    /// A method on evaluated values (all but a list's push, which changes a
+    /// variable). `qpos` is where a query argument starts, for its errors.
+    pub(crate) fn method_vals(&mut self, pos: Pos, qpos: Pos, b: Value, name: &str, vals: Vec<Value>) -> R<Value> {
         let objs = |m: &mut Self, list: Vec<Obj>| -> R<Value> {
             m.burn(list.len() as u64, pos)?;
             m.read.extend(list.iter().map(|o| o.id));
@@ -382,7 +402,7 @@ impl<'a> Machine<'a> {
             }
             (Value::Read(ty), _) => {
                 let Value::Text(q) = &vals[0] else { unreachable!() };
-                let list = self.host.find(&ty, q).map_err(|e| Error::new(args[0].pos, "query", &e, "a query is a read program in the Vault query language, of this capability's type"))?;
+                let list = self.host.find(&ty, q).map_err(|e| Error::new(qpos, "query", &e, "a query is a read program in the Vault query language, of this capability's type"))?;
                 objs(self, list)
             }
             (Value::Change(ty), "create") => {
@@ -414,14 +434,6 @@ impl<'a> Machine<'a> {
                 self.write(w, pos)?;
                 Ok(Value::Void)
             }
-            (Value::List(_), _) => {
-                let ExprKind::Var(var) = &base.kind else { unreachable!("checked") };
-                self.alloc(16, pos)?;
-                if let Value::List(xs) = Self::var(env, var) {
-                    xs.push(vals.pop().unwrap());
-                }
-                Ok(Value::Void)
-            }
             _ => unreachable!("checked"),
         }
     }
@@ -434,7 +446,7 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    fn builtin(&mut self, pos: Pos, name: &str, mut v: Vec<Value>) -> R<Value> {
+    pub(crate) fn builtin(&mut self, pos: Pos, name: &str, mut v: Vec<Value>) -> R<Value> {
         let text = |i: usize, v: &[Value]| match &v[i] {
             Value::Text(t) => t.clone(),
             _ => unreachable!("checked"),
@@ -607,7 +619,7 @@ impl<'a> Machine<'a> {
 }
 
 /// A whole, non-negative index inside `len`.
-fn index_of(k: i64, len: usize) -> Option<usize> {
+pub(crate) fn index_of(k: i64, len: usize) -> Option<usize> {
     if k < 0 || k % num::SCALE != 0 {
         return None;
     }

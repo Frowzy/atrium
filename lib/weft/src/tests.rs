@@ -42,9 +42,26 @@ fn mock() -> Mock {
     }
 }
 
+/// Runs on the interpreter and as native code, and checks they agree.
+fn both(s: &Skill, limits: Limits) -> Result<Outcome, Error> {
+    let a = run(s, &mut mock(), limits);
+    let b = exec::native(s, &mut mock(), limits);
+    match (&a, &b) {
+        (Ok(x), Ok(y)) => {
+            assert_eq!(x.value, y.value, "value");
+            assert_eq!(x.writes, y.writes, "writes");
+            assert_eq!(x.read, y.read, "reads");
+        }
+        (Err(x), Err(y)) if x.code == "fuel" => assert_eq!(x.code, y.code),
+        (Err(x), Err(y)) => assert_eq!(x, y),
+        _ => panic!("interpreter: {a:?}\nnative: {b:?}"),
+    }
+    a
+}
+
 fn go(src: &str) -> Result<Outcome, Error> {
     let s = compile(src)?;
-    run(&s, &mut mock(), Limits::default())
+    both(&s, Limits::default())
 }
 
 fn value(src: &str) -> String {
@@ -259,13 +276,13 @@ fn errors_teach() {
 #[test]
 fn limits_hold() {
     let s = compile("skill t() -> num { let i = 0\n while true { i = i + 1 }\n return i }").unwrap();
-    let e = run(&s, &mut mock(), Limits { fuel: 10_000, alloc: 1 << 20 }).unwrap_err();
+    let e = both(&s, Limits { fuel: 10_000, alloc: 1 << 20 }).unwrap_err();
     assert_eq!(e.code, "fuel");
     let s = compile("skill grow() -> num { let t = \"x\"\n while true { t = t + t }\n return 0 }").unwrap();
-    let e = run(&s, &mut mock(), Limits { fuel: 1 << 40, alloc: 1 << 20 }).unwrap_err();
+    let e = both(&s, Limits { fuel: 1 << 40, alloc: 1 << 20 }).unwrap_err();
     assert_eq!(e.code, "memory");
     let s = compile("fn f(n: num) -> num { return f(n + 1) }\nskill t() -> num { return f(0) }").unwrap();
-    let e = run(&s, &mut mock(), Limits::default()).unwrap_err();
+    let e = both(&s, Limits::default()).unwrap_err();
     assert!(e.code == "memory" || e.code == "runtime", "{e}");
 }
 
@@ -275,4 +292,162 @@ fn args_come_from_the_host() {
     assert_eq!(e.code, "runtime");
     assert!(e.msg.contains("'name'"), "{e}");
     assert_eq!(fails("skill t() -> text { return arg(1) }").code, "type");
+}
+
+/// Executable memory on the Linux host, by raw system calls: written,
+/// then made read+execute (never both).
+pub(crate) mod exec {
+    use crate::*;
+    use core::arch::asm;
+
+    unsafe fn sys(n: usize, a: [usize; 6]) -> isize {
+        let r: isize;
+        unsafe {
+            asm!("syscall", inlateout("rax") n as isize => r, in("rdi") a[0], in("rsi") a[1], in("rdx") a[2], in("r10") a[3], in("r8") a[4], in("r9") a[5], lateout("rcx") _, lateout("r11") _, options(nostack));
+        }
+        r
+    }
+
+    pub fn native(s: &Skill, host: &mut dyn Host, limits: Limits) -> Result<Outcome, Error> {
+        let code = native::compile(s);
+        let len = code.bytes.len().div_ceil(4096) * 4096;
+        unsafe {
+            let p = sys(9, [0, len, 3, 0x22, usize::MAX, 0]);
+            assert!(p > 0, "mmap");
+            core::ptr::copy_nonoverlapping(code.bytes.as_ptr(), p as *mut u8, code.bytes.len());
+            assert_eq!(sys(10, [p as usize, len, 5, 0, 0, 0]), 0, "mprotect");
+            let out = native::run(&code, p as *const u8, s, host, limits);
+            sys(11, [p as usize, len, 0, 0, 0, 0]);
+            out
+        }
+    }
+}
+
+/// Programs that stress what the native tier does differently: handles,
+/// copies, sweeping, loops and calls.
+#[test]
+fn native_agrees_on_edges() {
+    let programs = [
+        // Copies: a variable, an argument, a return, an iteration.
+        "fn add(xs: [num]) -> [num] { xs.push(9)\n return xs }
+         skill t() -> text {
+            let a = [1, 2]
+            let b = add(a)
+            for x in a { a.push(x) }
+            return text(sum(a) * 100 + len(a)) + \"|\" + text(sum(b) * 100 + len(b))
+         }",
+        // Return from inside nested loops, with lists alive.
+        "fn find(xs: [text], w: text) -> num {
+            let i = 0
+            for x in xs { for y in [x, x + \"!\"] { if y == w { return i } }\n i = i + 1 }
+            return -1
+         }
+         skill t() -> num { return find([\"a\", \"b\", \"c\"], \"b!\") * 10 + find([\"q\"], \"z\") }",
+        // break and continue, while.
+        "skill t() -> text {
+            let out: [text] = []
+            let i = 0
+            while true {
+                i = i + 1
+                if i % 2 == 0 { continue }
+                if i > 9 { break }
+                out.push(text(i))
+            }
+            return join(out, \",\")
+         }",
+        // Maps: assignment, iteration in key order, indexing.
+        "skill t() -> text {
+            let m: map<num> = map()
+            for w in words(\"b a c a b a\") {
+                if has(m, w) { m[w] = m[w] + 1 } else { m[w] = 1 }
+            }
+            let s = \"\"
+            for k in m { s = s + k + \"=\" + text(m[k]) + \" \" }
+            return trim(s)
+         }",
+        // Lists of lists and index assignment.
+        "skill t() -> text {
+            let g = [[0, 0], [0, 0]]
+            let row = g[1]
+            row[0] = 5
+            g[0] = row
+            return text(sum(g[0]) * 10 + sum(g[1])) + text(row[0] == g[0][0])
+         }",
+        // Recursion.
+        "fn fib(n: num) -> num { if n < 2 { return n }\n return fib(n - 1) + fib(n - 2) }
+         skill t() -> num { return fib(15) }",
+        // Text comparison and booleans.
+        "skill t() -> text { return text(\"apple\" < \"banana\") + text(not (1 >= 2) and (\"x\" == \"x\" or false)) }",
+        // Objects.
+        "skill t(r: Read<receipt>) -> text {
+            let s = \"\"
+            for o in r.all() { if o.has(\"date\") { s = s + o.merchant + \"/\" + o.get(\"amount\") + \"#\" + text(o.id) + \" \" } }
+            return s
+         }",
+        // Writes.
+        "skill t(r: Read<receipt>, c: Change<receipt>) -> num {
+            let n = 0
+            for o in r.find(\"receipt where merchant ~ taxi\") { c.set(o, \"category\", \"transport\")\n n = n + num(o.amount) }
+            c.create({merchant: \"x\", amount: n}, \"made\")
+            return n
+         }",
+        // Errors: each must match the interpreter's exactly.
+        "skill t() -> num { let xs = [1]\n return xs[3] }",
+        "skill t() -> num { let m: map<num> = map()\n m[\"a\"] = 1\n return m[\"b\"] }",
+        "skill t() -> num { return 9000000000000 * 9000000000000 }",
+        "skill t() -> num { let x = 9000000000000\n return x + x }",
+        "skill t() -> num { let x = 0 - 9000000000000\n return x - 9000000000000 }",
+        "skill t() -> num { return 1 / (2 - 2) }",
+        "fn f(n: num) -> num { return f(n + 1) }\n skill t() -> num { return f(0) }",
+        "skill t() -> num { let n = 0\n while true { n = n + 1 } \n return n }",
+        "skill t(r: Read<receipt>) -> num { return len(r.find(\"receipt where @@ = 1\")) }",
+        "skill t(n: Read<note>, c: Change<receipt>) -> num { for o in n.all() { c.delete(o) }\n return 0 }",
+    ];
+    for p in programs {
+        let s = compile(p).unwrap_or_else(|e| panic!("{e}\n{p}"));
+        let _ = both(&s, Limits::default());
+    }
+    // Running out of fuel or memory, in a loop that makes garbage.
+    let s = compile("skill t() -> num { let n = 0\n while true { let s = text(n) + \"x\"\n n = n + 1 }\n return n }").unwrap();
+    assert_eq!(both(&s, Limits { fuel: 50_000, alloc: 1 << 30 }).unwrap_err().code, "fuel");
+    let s = compile("skill t() -> num { let xs: [text] = []\n while true { xs.push(\"some text\") }\n return 0 }").unwrap();
+    assert_eq!(both(&s, Limits { fuel: 1 << 40, alloc: 1 << 16 }).unwrap_err().code, "memory");
+}
+
+#[test]
+fn native_agrees_on_bench_skills() {
+    for src in [include_str!("../../../bench/skills/C01.weft"), include_str!("../../../bench/skills/C02.weft"), include_str!("../../../bench/skills/C03.weft")] {
+        let s = compile(src).unwrap();
+        let _ = both(&s, Limits::default());
+    }
+}
+
+/// `cargo test -p weft --release native_is_faster -- --nocapture` prints the ratio.
+#[test]
+fn native_is_faster() {
+    extern crate std;
+    let s = compile(
+        "fn collatz(n: num) -> num {
+            let steps = 0
+            while n != 1 { if n % 2 == 0 { n = n / 2 } else { n = 3 * n + 1 }\n steps = steps + 1 }
+            return steps
+         }
+         skill t() -> num {
+            let best = 0
+            let i = 1
+            while i < 3000 { let c = collatz(i)\n if c > best { best = c }\n i = i + 1 }
+            let total = 0
+            let xs = range(0, 20000)
+            for x in xs { if x % 3 == 0 { total = total + x } }
+            return best * 1000000000 + total
+         }",
+    )
+    .unwrap();
+    let t0 = std::time::Instant::now();
+    let a = run(&s, &mut mock(), Limits::default()).unwrap();
+    let t1 = std::time::Instant::now();
+    let b = exec::native(&s, &mut mock(), Limits::default()).unwrap();
+    let t2 = std::time::Instant::now();
+    assert_eq!(a.value, b.value);
+    std::println!("interpreter {:?}, native {:?}, {:.1}x", t1 - t0, t2 - t1, (t1 - t0).as_secs_f64() / (t2 - t1).as_secs_f64());
 }

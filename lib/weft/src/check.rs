@@ -43,6 +43,15 @@ struct Checker<'a> {
     scopes: Vec<Vec<(String, Type)>>,
     ret: Type,
     loops: usize,
+    types: &'a mut Types,
+}
+
+/// Every expression's type, by the expression's address in the program
+/// (which doesn't move once parsed): what the native compiler needs.
+pub type Types = alloc::collections::BTreeMap<usize, Type>;
+
+pub fn key(e: &Expr) -> usize {
+    e as *const Expr as usize
 }
 
 fn list(t: Type) -> Type {
@@ -185,6 +194,12 @@ impl Checker<'_> {
     }
 
     fn expr(&mut self, e: &Expr, expected: Option<&Type>) -> Result<Type, Error> {
+        let t = self.expr_type(e, expected)?;
+        self.types.insert(key(e), t.clone());
+        Ok(t)
+    }
+
+    fn expr_type(&mut self, e: &Expr, expected: Option<&Type>) -> Result<Type, Error> {
         Ok(match &e.kind {
             ExprKind::Num(_) => Type::Num,
             ExprKind::Str(_) => Type::Text,
@@ -498,12 +513,13 @@ fn returns(stmts: &[Stmt]) -> bool {
     }
 }
 
-pub fn check(prog: &Program) -> Result<(), Error> {
+pub fn check(prog: &Program) -> Result<Types, Error> {
+    let mut types = Types::new();
     for f in &prog.funcs {
         if BUILTINS.contains(&f.name.as_str()) {
             return Err(err(f.pos, &alloc::format!("'{}' is a builtin's name", f.name), "choose another name"));
         }
-        let mut c = Checker { prog, scopes: alloc::vec![Vec::new()], ret: f.ret.clone(), loops: 0 };
+        let mut c = Checker { prog, scopes: alloc::vec![Vec::new()], ret: f.ret.clone(), loops: 0, types: &mut types };
         for (name, t) in &f.params {
             if f.skill && !matches!(t, Type::Read(_) | Type::Change(_)) {
                 return Err(err(f.pos, &alloc::format!("the skill's parameter '{name}' is {}", t.name()), "a skill's parameters are the capabilities it needs: Read<type> or Change<type>"));
@@ -518,5 +534,5 @@ pub fn check(prog: &Program) -> Result<(), Error> {
             return Err(err(f.pos, &alloc::format!("{} must end by returning {}", f.name, f.ret.name()), "end with return value (in every branch of a final if/else)"));
         }
     }
-    Ok(())
+    Ok(types)
 }
