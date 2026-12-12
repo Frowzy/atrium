@@ -5,18 +5,18 @@
 Import strategies:
 - **v1 heuristics**: 500 files in 25 ms → 135 receipts, 120 photos, 115 documents, 110 notes, 20 pdfs.
 - **v2 tolerant heuristics**: 500 files in 29 ms → 200 receipts, 120 photos, 110 notes, 50 documents, 20 statements.
-- **oracle enrichment (ceiling)**: 500 files in 30 ms → 220 receipts, 120 notes, 100 photos, 40 documents, 20 statements.
+- **oracle enrichment (ceiling)**: 500 files in 29 ms → 220 receipts, 120 notes, 100 photos, 40 documents, 20 statements.
 
 ## Summary
 
 | | tasks done right | median time (s) | mean steps | mean keystrokes | model calls | Seal prompts | undo restores exactly |
 |---|---|---|---|---|---|---|---|
 | Folder-and-apps baseline (modelled) | 40/60 (0 unsupported) | 31.6 | 26.7 | 107 | — | — | n/a |
-| Atrium, v1 heuristics | 32/60 (5 unsupported) | 16.3 | 1.3 | 40 | 55 | 3 | 14/14 |
-| Atrium, v2 tolerant heuristics | 38/60 (5 unsupported) | 16.3 | 1.3 | 40 | 55 | 3 | 14/14 |
-| Atrium, oracle enrichment (ceiling) | 54/60 (4 unsupported) | 16.6 | 1.3 | 40 | 56 | 3 | 14/14 |
+| Atrium, v1 heuristics | 35/60 (2 unsupported) | 16.6 | 1.3 | 40 | 58 | 4 | 14/14 |
+| Atrium, v2 tolerant heuristics | 41/60 (2 unsupported) | 16.6 | 1.3 | 40 | 58 | 4 | 14/14 |
+| Atrium, oracle enrichment (ceiling) | 57/60 (1 unsupported) | 16.6 | 1.3 | 40 | 59 | 4 | 14/14 |
 
-Atrium, v1 heuristics: 9 of 55 supported tasks were answered on the machine with no model call (Reflex, lenses, the editor, the timeline).
+Atrium, v1 heuristics: 9 of 58 supported tasks were answered on the machine with no model call (Reflex, lenses, the editor, the timeline).
 
 ### Done right, by category
 
@@ -31,23 +31,23 @@ Atrium, v1 heuristics: 9 of 55 supported tasks were answered on the machine with
 | organise | 8 | 6 | 5 | 5 | 7 |
 | recover | 4 | 3 | 4 | 4 | 4 |
 | reflex | 3 | 1 | 0 | 1 | 3 |
-| schedule | 3 | 3 | 0 | 0 | 0 |
+| schedule | 3 | 3 | 3 | 3 | 3 |
 | share | 2 | 1 | 0 | 0 | 1 |
 | track | 3 | 3 | 3 | 3 | 3 |
 | workstream | 2 | 1 | 2 | 2 | 2 |
 
 ### What went back to the model
 
-Across all read programs (first import strategy), tool results totalled **8.2 KB** of summaries; returning every selected row as JSON, as a conventional function-call API would, totals **164.6 KB** (20× more).
+Across all read programs (first import strategy), tool results totalled **8.7 KB** of summaries; returning every selected row as JSON, as a conventional function-call API would, totals **164.6 KB** (19× more).
 
 ### Latency sensitivity (median seconds, tasks both sides support)
 
 | model latency per call | baseline | Atrium (v1 heuristics) |
 |---|---|---|
 | 1.0 s | 31.6 | 14.3 |
-| 3.0 s | 31.6 | 16.3 |
-| 6.0 s | 31.6 | 19.3 |
-| 10.0 s | 31.6 | 23.3 |
+| 3.0 s | 31.6 | 16.6 |
+| 6.0 s | 31.6 | 19.6 |
+| 10.0 s | 31.6 | 23.6 |
 
 ## Per task
 
@@ -110,9 +110,9 @@ Across all read programs (first import strategy), tool results totalled **8.2 KB
 | P01 app | make me a habit tracker | ✓ 100%/100% 14 5 | ✓ 100%/100% 12 | ✓ 100%/100% 12 | ✓ 100%/100% 12 |
 | P02 app | (the person uses the habit tracker's "log" action: workout, 5 km run) | ✓ 100%/100% 19 5 | ✓ 100%/100% 10 ↺ | ✓ 100%/100% 10 ↺ | ✓ 100%/100% 10 ↺ |
 | P03 app | add a streak counter to my habit tracker | ✓ 100%/100% 4 1 | ✓ 100%/100% 20 | ✓ 100%/100% 20 | ✓ 100%/100% 20 |
-| S01 schedule | every Monday morning, file the previous week's taxi receipts under transport | ✓ 100%/100% 84 36 | — needs Tasks (M3.4): @clock 2026-12-07T09:00 | — needs Tasks (M3.4): @clock 2026-12-07T09:00 | — needs Tasks (M3.4): @clock 2026-12-07T09:00 |
-| S02 schedule | show me what's scheduled | ✓ 100%/100% 4 1 | — needs Tasks (M3.4) | — needs Tasks (M3.4) | — needs Tasks (M3.4) |
-| S03 schedule | stop filing taxi receipts automatically | ✓ 100%/100% 8 4 | — needs Tasks (M3.4): @clock 2026-12-14T09:00 | — needs Tasks (M3.4): @clock 2026-12-14T09:00 | — needs Tasks (M3.4): @clock 2026-12-14T09:00 |
+| S01 schedule | every Monday morning, file the previous week's taxi receipts under transport | ✓ 100%/100% 84 36 | ✓ 100%/100% 29 | ✓ 100%/100% 29 | ✓ 100%/100% 29 |
+| S02 schedule | show me what's scheduled | ✓ 100%/100% 4 1 | ✓ 100%/100% 13 | ✓ 100%/100% 13 | ✓ 100%/100% 13 |
+| S03 schedule | stop filing taxi receipts automatically | ✓ 100%/100% 8 4 | ✓ 100%/100% 17 | ✓ 100%/100% 17 | ✓ 100%/100% 17 |
 
 Notes:
 - A04 (v1 heuristics): counted 64, truth 95

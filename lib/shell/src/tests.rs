@@ -722,3 +722,74 @@ fn an_action_can_be_a_skill() {
     let out = desk.local(&mut v, "habits log run, read, stretch", "person", 2).unwrap();
     assert!(matches!(&out, Outcome::Applied { objects: 3, .. }), "{out:?}");
 }
+
+const TAXI: &str = "update receipt where merchant ~ taxi and date in {from}..{to} set category=transport";
+
+#[test]
+fn schedules_say_when_a_task_is_due() {
+    let mon = task::Every::parse("monday 09:00").unwrap();
+    let at = |s: &str| task::parse_time(s).unwrap();
+    assert_eq!(mon.last_due(at("2026-12-07T09:00")), at("2026-12-07T09:00"));
+    assert_eq!(mon.last_due(at("2026-12-07T08:59")), at("2026-11-30T09:00"));
+    assert_eq!(mon.last_due(at("2026-12-12T15:00")), at("2026-12-07T09:00"));
+    let s = task::slots(&mon, at("2026-12-07T09:00"));
+    assert_eq!(s.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(), vec!["2026-12-07", "2026-11-30", "2026-12-06"]);
+    let daily = task::Every::parse("every day at 7:30").unwrap();
+    assert_eq!(daily.last_due(at("2026-12-07T07:00")), at("2026-12-06T07:30"));
+    assert_eq!(task::Every::parse(&mon.describe()).unwrap(), mon);
+    assert!(task::Every::parse("fortnightly 9:00").is_err());
+    assert!(task::validate("monday 09:00", "update receipt set x={when}", 5).unwrap_err().contains("{when}"));
+    assert!(task::validate("monday 09:00", "export receipt", 5).is_err());
+}
+
+#[test]
+fn a_task_needs_the_chord_then_runs_on_schedule_within_its_budget() {
+    let mut v = sample();
+    let mut desk = desk::Desk::open(&mut v).unwrap();
+    let at = |s: &str| task::parse_time(s).unwrap();
+    // Claude proposes it; only the person's chord makes it real.
+    let out = desk.active().save_task(&mut v, "File taxi receipts", "monday 09:00", TAXI, 5, "claude", at("2026-07-08T10:00"));
+    assert!(matches!(&out, Outcome::NeedsApproval { reason, .. } if reason.contains("runs without you")), "{out:?}");
+    assert!(matches!(desk.active().approve(&mut v, at("2026-07-08T10:00")), Outcome::Applied { .. }));
+    // Not due yet: nothing happens.
+    assert!(desk.tick(&mut v, at("2026-07-13T08:00")).is_empty());
+    // Monday 20 July, after 09:00: last week's (13-19 July) taxi receipt; September's isn't touched.
+    let out = desk.local(&mut v, "/clock 2026-07-20T09:05", "person", 1).unwrap();
+    let Outcome::Applied { cause, objects: 1, .. } = &out else { panic!("{out:?}") };
+    let taxi = v.rows(Some("receipt")).unwrap().into_iter().find(|r| r.prop("merchant") == Some("Taxi Lisboa")).unwrap();
+    assert_eq!(taxi.prop("category"), Some("transport"));
+    assert_eq!(desk.clock_offset, at("2026-07-20T09:05") as i64 - 1);
+    // It ran: the same Monday doesn't run it again; the journal says who did it.
+    assert!(desk.tick(&mut v, at("2026-07-20T10:00")).is_empty());
+    let e = desk.current().journal.entries.iter().find(|e| e.cause == *cause).unwrap();
+    assert!(e.agent.starts_with("task "));
+    // A week with nothing to file is a run too, recorded but not undoable.
+    let out = desk.tick(&mut v, at("2026-07-27T09:00"));
+    assert!(matches!(&out[..], [Outcome::Unchanged(n)] if n.contains("nothing to change")), "{out:?}");
+    assert!(desk.tick(&mut v, at("2026-07-27T09:30")).is_empty());
+    // One undo reverses a run.
+    assert!(matches!(desk.active().undo(&mut v, Some(cause), 2), Outcome::Undone { reverted: 1, .. }));
+}
+
+#[test]
+fn pausing_is_free_but_resuming_or_widening_asks() {
+    let mut v = sample();
+    let mut sh = Shell::new("ws");
+    let at = |s: &str| task::parse_time(s).unwrap();
+    sh.save_task(&mut v, "Taxis", "monday 09:00", TAXI, 5, "claude", 1);
+    sh.approve(&mut v, 1);
+    // Claude may stop it without asking.
+    assert!(matches!(sh.run(&mut v, "update task where title = Taxis set status=cancelled", "claude", None, false, 2), Outcome::Applied { .. }));
+    assert!(sh.tick(&mut v, at("2026-07-20T09:00")).is_empty());
+    // But not start it again, or change what it does.
+    assert!(matches!(sh.run(&mut v, "update task where title = Taxis set status=active", "claude", None, false, 3), Outcome::NeedsApproval { .. }));
+    sh.reject();
+    assert!(matches!(sh.run(&mut v, "update task where title = Taxis set max_changes=500", "claude", None, false, 3), Outcome::NeedsApproval { .. }));
+    sh.reject();
+    // A run over its budget waits in the Seal for the person.
+    sh.save_task(&mut v, "Everything", "day 06:00", "update receipt set seen=yes", 2, "claude", 4);
+    sh.approve(&mut v, 4);
+    let out = sh.tick(&mut v, at("2026-07-20T09:00"));
+    assert!(matches!(&out[..], [Outcome::NeedsApproval { reason, .. }] if reason.contains("budget of 2")), "{out:?}");
+    assert!(matches!(sh.approve(&mut v, 5), Outcome::Applied { objects: 5, .. }));
+}

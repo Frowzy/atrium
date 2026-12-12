@@ -108,6 +108,9 @@ enum Action {
     /// The person types this into the Prompt (Reflex or, if it isn't
     /// local, Claude answering it as the task with that `say:` would).
     Say(String),
+    /// Time passes: the clock reaches this time ("2026-12-07T09:00") and due
+    /// tasks run. Not the person's effort, so it costs nothing.
+    Clock(String),
 }
 
 #[derive(Clone, Debug)]
@@ -160,6 +163,8 @@ fn parse_actions(s: &str) -> Vec<Action> {
                 Action::Edit(t.into())
             } else if let Some(n) = a.strip_prefix("@scrub ") {
                 Action::Scrub(n.trim().parse().unwrap_or(1))
+            } else if let Some(t) = a.strip_prefix("@clock ") {
+                Action::Clock(t.trim().into())
             } else if let Some(t) = a.strip_prefix("@say ") {
                 Action::Say(t.trim().into())
             } else if let Some(name) = a.strip_prefix("skill ") {
@@ -413,7 +418,10 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
     // Earlier turns Claude answered, for Reflex to learn from.
     for (phrase, program) in &task.learn {
         desk.begin_turn(&mut v, phrase);
-        tool(&mut desk, &mut v, program);
+        if let Outcome::NeedsApproval { .. } = tool(&mut desk, &mut v, program) {
+            // The person approved it then (a task, say).
+            approve(&mut desk, &mut v);
+        }
     }
     let actions = pick(&task.variants, &mut v);
     desk.begin_turn(&mut v, &task.say);
@@ -450,6 +458,10 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
                 }
                 Some(out) => out,
                 None => Outcome::Error(String::from("not a Reflex request")),
+            },
+            Action::Clock(t) => match desk.local(&mut v, &format!("/clock {t}"), "person", 10) {
+                Some(out) => out,
+                None => Outcome::Error(String::from("/clock didn't parse")),
             },
             Action::Say(text) => {
                 run.steps += 1;
@@ -1210,6 +1222,14 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
     let oracle = oracle(&tasks);
     let mut inputs: Vec<(String, Input, String)> = Vec::new(); // (task, what is typed, expected line)
     let mut exported: Vec<String> = Vec::new(); // what must be on the stick afterwards
+    // The benchmark's today, in the machine too: skills, apps and Tasks see
+    // the same dates as the simulator.
+    {
+        let clock = format!("/clock {TODAY}T12:00");
+        let (out, _) = type_say(&mut desk, &mut v, &clock, &oracle);
+        let l = out.as_ref().map_or(String::from("text"), |o| shell::result_line(o, &v.rows(None).unwrap()));
+        inputs.push((String::from("clock"), Input::Say(clock), l));
+    }
     let line = |out: &Outcome, v: &mut SimVault| shell::result_line(out, &v.rows(None).unwrap());
     for t in &tasks {
         let actions = pick(&t.variants, &mut v);
@@ -1248,6 +1268,7 @@ pub fn qemu(args: &[String]) -> Result<(), String> {
                 }
                 Action::Program(_) | Action::Reflex | Action::Undo => {}
                 Action::Say(text) => say(&mut desk, &mut v, text, &mut typed, &mut exported),
+                Action::Clock(t) => say(&mut desk, &mut v, &format!("/clock {t}"), &mut typed, &mut exported),
                 Action::Edit(text) => {
                     let sh = desk.active();
                     sh.begin_edit(&mut v).map_err(|e| format!("{}: {e}", t.id))?;

@@ -33,6 +33,9 @@
 #            TEXT in the opened note, and presses Esc (the in-place editor).
 #            @scrub N: "history", ← N times, Enter (undo, or redo if it was
 #            undone), Esc: the Seal timeline, from the keyboard.
+#   @clock TIME: time passes until TIME (2026-12-07T09:00); due Tasks run.
+#   skill NAME: a Weft skill from bench/skills/NAME.weft. tool NAME {json}:
+#            any tool call with its whole input.
 #   recover: yes = also check that undo restores the exact prior state.
 #
 # Today is 2026-12-01, so "last summer" is June–August 2026.
@@ -524,14 +527,15 @@ base: app; scan
 [S01] schedule
 say: every Monday morning, file the previous week's taxi receipts under transport
 setup: create receipt set merchant="Taxi Lisboa", date=2026-12-02, amount=14.20
-atrium: unsupported: needs Tasks (M3.4): @clock 2026-12-07T09:00
+atrium: tool task_schedule {"title": "File taxi receipts", "every": "monday 09:00", "run": "update receipt where merchant ~ taxi and date in {from}..{to} set category=transport", "max_changes": 20} ;; @clock 2026-12-07T09:00
 truth: receipt where merchant ~ taxi and date = 2026-12-02
 score: exists receipt where merchant ~ taxi and date = 2026-12-02 and category = transport = 1
 base: go Receipts/2026/*; filter-name taxi; scan; edit 9
 
 [S02] schedule
 say: show me what's scheduled
-atrium: unsupported: needs Tasks (M3.4)
+learn: every Monday morning, file the previous week's taxi receipts under transport => tool task_schedule {"title": "File taxi receipts", "every": "monday 09:00", "run": "update receipt where merchant ~ taxi and date in {from}..{to} set category=transport", "max_changes": 20}
+atrium: task | table title every status
 truth: receipt where merchant ~ taxi and date = 2026-12-02
 score: rows 1
 base: app; scan
@@ -539,7 +543,8 @@ base: app; scan
 [S03] schedule
 say: stop filing taxi receipts automatically
 setup: create receipt set merchant="Taxi Lisboa", date=2026-12-09, amount=9.80
-atrium: unsupported: needs Tasks (M3.4): @clock 2026-12-14T09:00
+learn: every Monday morning, file the previous week's taxi receipts under transport => tool task_schedule {"title": "File taxi receipts", "every": "monday 09:00", "run": "update receipt where merchant ~ taxi and date in {from}..{to} set category=transport", "max_changes": 20}
+atrium: update task where title ~ taxi set status=cancelled ;; @clock 2026-12-14T09:00
 truth: receipt where merchant ~ taxi and date = 2026-12-09
 score: exists receipt where date = 2026-12-09 and category = transport = 0
 base: app; edit 6

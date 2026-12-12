@@ -18,6 +18,7 @@ pub mod editor;
 pub mod query;
 pub mod reflex;
 pub mod skill;
+pub mod task;
 pub mod tools;
 pub mod vaultstore;
 pub mod view;
@@ -239,6 +240,8 @@ pub struct Shell {
     pub outbox: Vec<Outbound>,
     /// Today's date ("YYYY-MM-DD"), as skills see it; set by whoever owns the clock.
     pub today: String,
+    /// While a task runs: how many things one run may change.
+    budget: Option<usize>,
     pending: Option<Pending>,
     seq: u32,
 }
@@ -255,6 +258,7 @@ impl Shell {
             scrub: None,
             outbox: Vec::new(),
             today: String::new(),
+            budget: None,
             pending: None,
             seq: 0,
         }
@@ -417,7 +421,10 @@ impl Shell {
         } else if agent == "person" {
             Decision::Auto
         } else {
-            broker::mediate(&cs, &types, &self.delegation, tainted, time)
+            match (broker::mediate(&cs, &types, &self.delegation, tainted, time), self.budget) {
+                (Decision::Auto, Some(max)) if cs.objects() > max => Decision::Ask(format!("over the task's budget of {max} changes a run")),
+                (d, _) => d,
+            }
         };
         match decision {
             Decision::Deny(why) => Outcome::Denied(why),
@@ -621,7 +628,7 @@ impl Shell {
             Local::Unpin(name) => return self.unpin(store, &name, time),
             Local::Do(p) => self.run(store, &p, agent, None, false, time),
             Local::Program(p) => self.run(store, &p, "reflex", None, false, time),
-            Local::Import | Local::History | Local::NewWorkstream(_) | Local::Switch(_) => return None,
+            Local::Import | Local::History | Local::NewWorkstream(_) | Local::Switch(_) | Local::Clock(_) => return None,
         })
     }
 
@@ -683,6 +690,9 @@ impl Shell {
             None => self.journal.last_undoable(),
         };
         let Some(target) = target.cloned() else { return Outcome::Error(String::from("there is nothing to undo")) };
+        if target.class == Class::Read {
+            return Outcome::Error(format!("“{}” changed nothing, so there is nothing to undo", target.summary));
+        }
         if target.class != Class::Local {
             return Outcome::Error(format!("“{}” left this machine: it can't be undone", target.summary));
         }
@@ -741,7 +751,7 @@ impl Shell {
 }
 
 /// Types the shell keeps for itself (the conversation); `*` skips them.
-pub const SYSTEM_TYPES: [&str; 6] = ["message", broker::JOURNAL_TYPE, LENS_TYPE, app::APP_TYPE, WORKSTREAM_TYPE, PHRASE_TYPE];
+pub const SYSTEM_TYPES: [&str; 7] = ["message", broker::JOURNAL_TYPE, LENS_TYPE, app::APP_TYPE, task::TASK_TYPE, WORKSTREAM_TYPE, PHRASE_TYPE];
 
 /// Workstreams: a goal with its own canvas, conversation, journal and policy.
 pub const WORKSTREAM_TYPE: &str = "workstream";

@@ -1,4 +1,4 @@
-//! Claude's interface to the shell: four tools, a schema summary and the
+//! Claude's interface to the shell: five tools, a schema summary and the
 //! system prompt that teaches the query language.
 
 use crate::{Outcome, Row, Shell, Store};
@@ -31,7 +31,12 @@ Apps (app_save): a kept view plus actions, for things the person will do again (
   An action is a form: fields the person fills in, and a write program with {field} and {today} slots
   (create habit set name={name}, date={today}, detail={detail}), or a Weft skill reading arg(\"field\").
   The person runs it by typing the app's title, the action and the values: habits log workout \"5 km run\".
-  To change an app, read it (app where title = Habits | table title program actions), then app_save it again.";
+  To change an app, read it (app where title = Habits | table title program actions), then app_save it again.
+Tasks (task_schedule): work that repeats on a schedule and runs on the machine without you, e.g. every monday 09:00:
+  update receipt where merchant ~ taxi and date in {from}..{to} set category=transport
+  ({from}..{to} are the whole days of the period that just ended: last week, or yesterday; {today} is today.)
+  The person approves a new or changed task in the Seal. List them with task | table title every status;
+  pause or stop one with update task where title = \"...\" set status=paused (or cancelled).";
 
 /// Weft, for what the query language can't say: logic per item, arithmetic,
 /// parsing text into objects. Kept short: it lives in the cached prompt.
@@ -123,6 +128,28 @@ pub fn tool_defs() -> Value {
             ),
         ]),
         Value::obj(vec![
+            ("name", "task_schedule".into()),
+            (
+                "description",
+                "Schedule work that runs on the machine without you or the person: a write program (or a Weft skill) on a \
+                 schedule, with a budget of changes per run. The person approves it in the Seal first. Changing a task \
+                 with the same title needs approval again; to pause or stop one, update task ... set status=paused (or cancelled)."
+                    .into(),
+            ),
+            (
+                "input_schema",
+                schema(
+                    vec![
+                        ("title", prop("A short name, e.g. File taxi receipts")),
+                        ("every", prop("When: \"monday 09:00\" (weekly) or \"day 07:30\" (daily), UTC")),
+                        ("run", prop("A write program with {today} and {from}..{to} (the days of the period that just ended), or a Weft skill")),
+                        ("max_changes", Value::obj(vec![("type", "integer".into()), ("description", "How many things one run may change before it waits for the person".into())])),
+                    ],
+                    vec!["title", "every", "run", "max_changes"],
+                ),
+            ),
+        ]),
+        Value::obj(vec![
             ("name", "run_skill".into()),
             (
                 "description",
@@ -172,6 +199,13 @@ pub fn run(shell: &mut Shell, store: &mut dyn Store, name: &str, input: &Value, 
             Ok(actions) => shell.save_app(store, title, view, &actions, "claude", time),
             Err(e) => Outcome::Error(String::from(e)),
         };
+    }
+    if name == "task_schedule" {
+        let (Some(title), Some(every), Some(run)) = (input.str("title"), input.str("every"), input.str("run")) else {
+            return Outcome::Error(String::from("task_schedule needs title, every, run and max_changes"));
+        };
+        let max = input.get("max_changes").and_then(|v| v.as_i64()).map_or(20, |m| m.max(0) as usize);
+        return shell.save_task(store, title, every, run, max, "claude", time);
     }
     if name == "run_skill" {
         let Some(src) = input.str("source") else { return Outcome::Error(String::from("missing \"source\"")) };

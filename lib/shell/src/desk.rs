@@ -14,6 +14,8 @@ pub struct Desk {
     pub reflex: Reflex,
     /// The current turn: what the person said, and the programs Claude ran.
     turn: Option<(String, Vec<(String, bool)>)>,
+    /// Seconds added to the machine's clock (`/clock`).
+    pub clock_offset: i64,
 }
 
 impl Desk {
@@ -29,7 +31,7 @@ impl Desk {
                 reflex.learn(p, prog);
             }
         }
-        Ok(Desk { shells: alloc::vec![sh], active: 0, reflex, turn: None })
+        Ok(Desk { shells: alloc::vec![sh], active: 0, reflex, turn: None, clock_offset: 0 })
     }
 
     pub fn active(&mut self) -> &mut Shell {
@@ -84,6 +86,37 @@ impl Desk {
         Outcome::Switched { name: title, created }
     }
 
+    /// Runs the tasks due at `now` in every workstream, loading a
+    /// workstream's shell (without switching to it) if it has tasks.
+    pub fn tick(&mut self, store: &mut dyn Store, now: u64) -> Vec<Outcome> {
+        let mut names: Vec<String> = Vec::new();
+        for r in store.rows(Some(crate::task::TASK_TYPE)).unwrap_or_default() {
+            let ws = String::from(r.prop("workstream").unwrap_or(DEFAULT_WORKSTREAM));
+            if r.prop("status").unwrap_or("active") == "active" && !names.contains(&ws) {
+                names.push(ws);
+            }
+        }
+        let mut out = Vec::new();
+        for ws in names {
+            let i = match self.shells.iter().position(|s| s.workstream == ws) {
+                Some(i) => i,
+                None => {
+                    let mut sh = Shell::new(&ws);
+                    if sh.load(store).is_err() {
+                        continue;
+                    }
+                    sh.restore(store);
+                    self.shells.push(sh);
+                    self.shells.len() - 1
+                }
+            };
+            let today = self.shells[self.active].today.clone();
+            self.shells[i].today = today;
+            out.extend(self.shells[i].tick(store, now));
+        }
+        out
+    }
+
     /// A new request from the person. The previous turn is over: if Claude
     /// answered it with exactly one read that showed something, Reflex
     /// learns the phrasing (and keeps it in the Vault).
@@ -117,6 +150,19 @@ impl Desk {
         match self.reflex.lookup(text)? {
             Local::NewWorkstream(n) => Some(self.switch(store, &n, true, agent, time)),
             Local::Switch(n) => Some(self.switch(store, &n, false, agent, time)),
+            Local::Clock(t) => Some(match crate::task::parse_time(&t) {
+                Some(at) => {
+                    // `time` already includes the offset: move it by the difference.
+                    self.clock_offset += at as i64 - time as i64;
+                    let ran = self.tick(store, at);
+                    let n = ran.len();
+                    ran.into_iter().rev().find(|o| !o.is_error()).unwrap_or(Outcome::Unchanged(format!(
+                        "the time is now {t}; {}",
+                        if n == 0 { String::from("no task was due") } else { format!("{n} task{} failed", if n == 1 { "" } else { "s" }) }
+                    )))
+                }
+                None => Outcome::Error(String::from("/clock YYYY-MM-DDTHH:MM")),
+            }),
             l => self.active().local(store, l, agent, time),
         }
     }

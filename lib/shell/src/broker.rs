@@ -75,6 +75,11 @@ pub fn mediate(cs: &Changeset, types: &[&str], d: &Delegation, tainted: bool, no
     if types.contains(&crate::WORKSTREAM_TYPE) && cs.keys().iter().any(|k| !matches!(*k, "title" | "goal")) {
         return Decision::Ask(String::from("changes what Claude may do in a workstream"));
     }
+    // A task is authority over the future: making one, or widening one
+    // (anything but its title, or pausing/cancelling it), needs the chord.
+    if types.contains(&crate::task::TASK_TYPE) && cs.ops.iter().any(widens_task) {
+        return Decision::Ask(String::from("schedules work that runs without you"));
+    }
     if cs.deletes() > 0 && !d.delete {
         return Decision::Ask(format!("deletes {} object{}", cs.deletes(), if cs.deletes() == 1 { "" } else { "s" }));
     }
@@ -85,6 +90,19 @@ pub fn mediate(cs: &Changeset, types: &[&str], d: &Delegation, tainted: bool, no
         return Decision::Ask(String::from("proposed after reading external content"));
     }
     Decision::Auto
+}
+
+fn widens_task(op: &crate::change::Op) -> bool {
+    use crate::change::Op;
+    match op {
+        Op::Create { ty, .. } => ty == crate::task::TASK_TYPE,
+        Op::Set { props, .. } => props.iter().any(|(k, v)| match k.as_str() {
+            "title" => false,
+            "status" => v == "active",
+            _ => true,
+        }),
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

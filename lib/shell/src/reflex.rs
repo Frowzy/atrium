@@ -37,6 +37,9 @@ pub enum Local {
     /// "switch to NAME".
     Switch(String),
     Program(String),
+    /// "/clock 2026-12-07T09:00": the time is now that, and due tasks run
+    /// (for tests and demos: the machine's clock may be wrong or early).
+    Clock(String),
 }
 
 /// A learned phrasing: words (a slot is `None`) and the program, in which
@@ -95,6 +98,9 @@ impl Reflex {
         let raw = text.trim();
         if let Some(p) = raw.strip_prefix("/do ") {
             return Some(Local::Do(p.trim().into()));
+        }
+        if let Some(t) = raw.strip_prefix("/clock ") {
+            return Some(Local::Clock(t.trim().into()));
         }
         let lower = raw.to_lowercase();
         for prefix in ["keep this as ", "keep it as ", "pin this as ", "save this as "] {

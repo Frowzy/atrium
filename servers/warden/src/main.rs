@@ -135,8 +135,13 @@ fn main(mut boot: Bootstrap) {
         handles.len() - 1
     });
     loop {
-        let which = match rt::wait(&handles, None) {
+        // Tasks: check what is due every 30 seconds, whatever else happens.
+        let which = match rt::wait(&handles, Some(30_000_000)) {
             Ok(i) => i,
+            Err(Error::TimedOut) => {
+                w.tick();
+                continue;
+            }
             Err(e) => {
                 println!("warden: wait failed: {e:?}");
                 return;
@@ -364,6 +369,26 @@ fn unlock(vault: &mut VaultClient, glass: Handle, chord: Option<Handle>) -> bool
 }
 
 impl Warden {
+    /// The time, with the `/clock` offset (see shell::reflex::Local::Clock).
+    fn now(&self) -> u64 {
+        (rt::unix_time() as i64 + self.desk.clock_offset).max(0) as u64
+    }
+
+    /// Runs the tasks that are due. Their results reach the person through
+    /// the canvas, the timeline and the Seal strip (or the Seal, if a run
+    /// is over its budget).
+    fn tick(&mut self) {
+        let now = self.now();
+        self.desk.active().today = shell::weft::date::iso((now / 86_400) as i64);
+        let ran = self.desk.tick(&mut RemoteStore(&mut self.vault), now);
+        if !ran.is_empty() {
+            for out in &ran {
+                println!("warden: task ran: {}", out.for_model());
+            }
+            self.draw();
+        }
+    }
+
     fn result(&mut self, req: u32, out: &Outcome) -> Vec<u8> {
         let rows = RemoteStore(&mut self.vault).rows(None).unwrap_or_default();
         let line = shell::result_line(out, &rows);
@@ -379,7 +404,7 @@ impl Warden {
     fn request(&mut self, data: &[u8]) -> Vec<u8> {
         let Some(r) = Reader::new(data) else { return Writer::new(msg::FAILED).str(msg::TEXT, "malformed").finish() };
         let req = r.u32(msg::REQ).unwrap_or(0);
-        let now = rt::unix_time();
+        let now = self.now();
         // Skills and app actions see one date for the whole request.
         self.desk.active().today = shell::weft::date::iso((now / 86_400) as i64);
         let ok = Writer::new(msg::OK).u32(msg::REQ, req).finish();
@@ -678,7 +703,8 @@ impl Warden {
         if self.desk.current().pending().is_none() {
             return;
         }
-        let mut out = self.desk.active().approve(&mut RemoteStore(&mut self.vault), rt::unix_time());
+        let now = self.now();
+        let mut out = self.desk.active().approve(&mut RemoteStore(&mut self.vault), now);
         if matches!(out, Outcome::Sending { .. }) {
             if let Some(done) = self.perform_outbox() {
                 out = done;
@@ -798,7 +824,14 @@ impl Warden {
             (Some((_, v)), _) => format!("{notice}approve? install Atrium {v} (signed; restarts) — Ctrl+Alt+Enter"),
             (None, Some((what, why))) => format!("{notice}approve? {what} ({why}) — Ctrl+Alt+Enter"),
             (None, None) if self.desk.current().tainted => String::from("read external content: changes need approval"),
-            (None, None) => String::from("0 tasks"),
+            (None, None) => {
+                let tasks = self.desk.current().tasks(&mut RemoteStore(&mut self.vault));
+                let active = tasks.iter().filter(|t| t.status == "active").count();
+                match tasks.iter().find(|t| t.status == "active") {
+                    Some(t) if active == 1 => format!("1 task: {}, {}", t.title, t.every.describe()),
+                    _ => format!("{active} task{}", if active == 1 { "" } else { "s" }),
+                }
+            }
         };
         self.send(Writer::new(ui::SET_SEAL).str(ui::TEXT, &grants).str(ui::STATUS, &status).finish());
         let names = self.desk.workstreams(&mut RemoteStore(&mut self.vault));
@@ -811,7 +844,10 @@ impl Warden {
         let mut w = Writer::new(ui::SET_TIMELINE);
         for e in &self.desk.current().journal.entries {
             // 0 live, 1 undone, 2 left the machine (can't be undone).
-            let flag = if e.class != shell::broker::Class::Local { 2 } else { e.undone_by.is_some() as u8 };
+            let flag = match e.class {
+                shell::broker::Class::Local | shell::broker::Class::Read => e.undone_by.is_some() as u8,
+                _ => 2,
+            };
             w = w.str(ui::TEXT, &e.summary).u8(ui::FLAG, flag);
         }
         if let Some(i) = self.desk.current().scrub {
