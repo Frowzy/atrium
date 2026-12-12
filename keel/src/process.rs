@@ -20,6 +20,9 @@ pub struct Process {
     pub space: SpinLock<AddressSpace>,
     pub handles: SpinLock<HandleTable>,
     pub live_threads: AtomicUsize,
+    /// May map code it made (CODE_LOAD): only processes started to run
+    /// generated code, such as Weft skills.
+    pub may_load_code: core::sync::atomic::AtomicBool,
     next_map: AtomicU64,
     mappings: SpinLock<Vec<(u64, Arc<MemoryObject>)>>,
 }
@@ -34,6 +37,7 @@ impl Process {
             space: SpinLock::new(AddressSpace::new_user()),
             handles: SpinLock::new(HandleTable::default()),
             live_threads: AtomicUsize::new(0),
+            may_load_code: core::sync::atomic::AtomicBool::new(false),
             next_map: AtomicU64::new(MAP_BASE),
             mappings: SpinLock::new(Vec::new()),
         })
@@ -66,6 +70,23 @@ impl Process {
         drop(space);
         self.mappings.lock().push((va, mem.clone()));
         Ok(())
+    }
+
+    /// Copies code into fresh pages mapped read+execute, never writable:
+    /// the bytes the process wrote stay in their own (non-executable) pages.
+    pub fn load_code(&self, code: &[u8]) -> Result<u64, Error> {
+        if !self.may_load_code.load(Ordering::SeqCst) {
+            return Err(Error::AccessDenied);
+        }
+        let mem = MemoryObject::allocate(code.len() as u64, false)?;
+        for (i, chunk) in code.chunks(4096).enumerate() {
+            let dst = crate::mem::phys_to_virt(mem.pages[i]) as *mut u8;
+            unsafe {
+                core::ptr::copy_nonoverlapping(chunk.as_ptr(), dst, chunk.len());
+                core::ptr::write_bytes(dst.add(chunk.len()), 0xCC, 4096 - chunk.len());
+            }
+        }
+        self.map(&mem, false, true)
     }
 
     pub fn thread_exited(&self, _t: &Thread) {

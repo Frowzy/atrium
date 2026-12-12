@@ -451,3 +451,30 @@ fn native_is_faster() {
     assert_eq!(a.value, b.value);
     std::println!("interpreter {:?}, native {:?}, {:.1}x", t1 - t0, t2 - t1, (t1 - t0).as_secs_f64() / (t2 - t1).as_secs_f64());
 }
+
+#[test]
+fn runs_cross_the_wire() {
+    let s = compile(
+        "skill t(r: Read<receipt>, c: Change<receipt>) -> text {
+            for o in r.find(\"receipt where merchant ~ taxi\") { c.set(o, \"category\", \"transport\") }
+            let all = r.all()
+            c.append(all[3], \"checked\")
+            c.delete(all[2])
+            c.create({merchant: \"x\", amount: 2.5}, \"made\")
+            return \"ok\"
+         }",
+    )
+    .unwrap();
+    let out = exec::native(&s, &mut mock(), Limits::default());
+    let back = wire::read_done(&wire::done(&out)).unwrap().unwrap();
+    let out = out.unwrap();
+    assert_eq!((back.value.show(), &back.writes, &back.read, back.fuel_used), (out.value.show(), &out.writes, &out.read, out.fuel_used));
+    let e = Error::new(Pos { line: 3, col: 4 }, "query", "unknown property", "a hint");
+    assert_eq!(wire::read_done(&wire::done(&Err(e.clone()))).unwrap().unwrap_err(), e);
+    let objs = mock().find("receipt", "").unwrap();
+    assert_eq!(wire::read_objs(&wire::objs(&Ok(objs.clone()))).unwrap(), objs);
+    assert_eq!(wire::read_objs(&wire::objs(&Err("no".into()))).unwrap_err(), "no");
+    assert_eq!(wire::read_text(&wire::text(&Ok("hi".into()))).unwrap(), "hi");
+    let (src, today, l) = wire::read_start(&wire::start("x", "2026-12-12", Limits { fuel: 5, alloc: 6 })).unwrap();
+    assert_eq!((src.as_str(), today.as_str(), l.fuel, l.alloc), ("x", "2026-12-12", 5, 6));
+}

@@ -111,7 +111,7 @@ fn main() -> ExitCode {
 }
 
 /// Server binaries packed into the boot bundle, in start order.
-const SERVERS: &[&str] = &["glass", "inputd", "netd", "vaultd", "warden", "usbd", "mediad", "conductor"];
+const SERVERS: &[&str] = &["glass", "inputd", "netd", "vaultd", "warden", "usbd", "mediad", "conductor", "weftrun"];
 
 pub fn build() -> Result<PathBuf, String> {
     provenance()?;

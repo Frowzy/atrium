@@ -246,6 +246,18 @@ version = "0.1.0"
 [[package]]
 name = "weft"
 version = "0.1.0"
+dependencies = [
+ "proto",
+]
+
+[[package]]
+name = "weftrun"
+version = "0.1.0"
+dependencies = [
+ "proto",
+ "rt",
+ "weft",
+]
 
 [[package]]
 name = "x509"

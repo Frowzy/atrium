@@ -88,6 +88,47 @@ struct Warden {
     power: Option<Handle>,
 }
 
+/// The launcher for weftrun, Keel's skill runner image.
+static SKILLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Runs a skill in a fresh weftrun process: it holds only the channel made
+/// here, and every Vault read it makes is answered through `host`, which
+/// enforces the skill's capabilities.
+fn run_isolated(_skill: &shell::weft::Skill, src: &str, host: &mut dyn shell::weft::Host, limits: shell::weft::Limits) -> Result<shell::weft::Outcome, shell::weft::Error> {
+    use rt::proto::skill as t;
+    use shell::weft::{Error, Pos, wire};
+    let fail = |m: &str| Error::new(Pos::default(), "runtime", m, "");
+    let launcher = Handle(SKILLS.load(core::sync::atomic::Ordering::SeqCst));
+    let (mine, theirs) = rt::channel().map_err(|_| fail("no channel for the skill"))?;
+    if rt::spawn(launcher, theirs).is_err() {
+        mine.close();
+        return Err(fail("the skill's process could not start"));
+    }
+    let result = (|| {
+        rt::send(mine, &wire::start(src, &host.today(), limits), &[]).map_err(|_| fail("the skill's process went away"))?;
+        loop {
+            // Fuel bounds every run; this only catches a runner that hangs.
+            if rt::wait(&[mine], Some(30_000_000)).is_err() {
+                return Err(fail("the skill took too long"));
+            }
+            let (m, _) = rt::recv(mine).map_err(|_| fail("the skill's process stopped"))?;
+            let Some(r) = Reader::new(&m) else { return Err(fail("a malformed message from the skill")) };
+            let reply = match r.kind {
+                t::FIND => wire::objs(&host.find(&r.string(t::TYPE), &r.string(t::PROGRAM))),
+                t::CONTENT => wire::text(&host.content(r.u64(t::ID).unwrap_or(0))),
+                t::ARG => match host.arg(&r.string(t::NAME)) {
+                    Some(v) => wire::text(&Ok(v)),
+                    None => Writer::new(t::NONE).finish(),
+                },
+                _ => return wire::read_done(&m).unwrap_or_else(|| Err(fail("a malformed result from the skill"))),
+            };
+            rt::send(mine, &reply, &[]).map_err(|_| fail("the skill's process went away"))?;
+        }
+    })();
+    mine.close();
+    result
+}
+
 fn main(mut boot: Bootstrap) {
     let vault = VaultClient::new(boot.take("vault").expect("no vault channel"));
     let glass = boot.take("seal").expect("no seal channel");
@@ -96,6 +137,17 @@ fn main(mut boot: Bootstrap) {
     let media = boot.take("media");
     // Keel's ACPI thread: the power button and the lid; asking to switch off.
     let power = boot.take("power");
+    // Each skill runs as native code in a process of its own.
+    if let Some(l) = boot.take("skills") {
+        SKILLS.store(l.0, core::sync::atomic::Ordering::SeqCst);
+        shell::skill::set_runner(run_isolated);
+    }
+    // Only skill runners may make code executable; the broker may not.
+    if rt::code_load(&[0xC3]).is_ok() {
+        println!("warden: Keel let the broker load code; it should not");
+    } else {
+        println!("warden: loading code is refused here (only skill runners may)");
+    }
     let mut vault = vault;
     if !unlock(&mut vault, glass, chord) {
         return;

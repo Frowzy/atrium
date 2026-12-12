@@ -36,6 +36,8 @@ pub mod nr {
     pub const PCI_INFO: u64 = 54;
     pub const IO_IN: u64 = 55;
     pub const IO_OUT: u64 = 56;
+    pub const SPAWN: u64 = 60;
+    pub const CODE_LOAD: u64 = 61;
 }
 
 global_asm!(
@@ -263,6 +265,32 @@ fn dispatch(n: u64, a: [u64; 5], second: &mut u64) -> Result<u64, Error> {
                     Ok(0)
                 }
             }
+        }
+        // a = (launcher, channel): a new process from the launcher's image,
+        // holding only that channel (as "host"); returns its pid.
+        nr::SPAWN => {
+            let l = get(&p, a[0])?;
+            let Object::Launcher { name, image } = l.object else { return Err(Error::WrongType) };
+            let mut table = p.handles.lock();
+            let ch = table.get(a[1])?;
+            if !matches!(ch.object, Object::Channel(_)) {
+                return Err(Error::WrongType);
+            }
+            if ch.rights & rights::TRANSFER == 0 {
+                return Err(Error::AccessDenied);
+            }
+            let ch = table.remove(a[1])?;
+            drop(table);
+            let child = crate::loader::spawn(name, image, alloc::vec![("host", ch)], Vec::new(), true).map_err(|_| Error::NoMemory)?;
+            Ok(child.pid)
+        }
+        // a = (ptr, len): the bytes become read+execute code; returns where.
+        nr::CODE_LOAD => {
+            if a[1] == 0 || a[1] > 16 << 20 {
+                return Err(Error::InvalidArgs);
+            }
+            let code = read_user(&p, a[0], a[1])?;
+            p.load_code(&code)
         }
         _ => Err(Error::NotSupported),
     }

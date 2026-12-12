@@ -45,6 +45,9 @@ pub enum Object {
     /// A range of I/O ports (the PS/2 controller's, say): IO_IN and IO_OUT
     /// may touch only these.
     IoPorts { base: u16, len: u16 },
+    /// The right to start new processes from one image in the boot bundle
+    /// (the skill runner), each with only the channel it is handed.
+    Launcher { name: &'static str, image: &'static [u8] },
 }
 
 #[derive(Clone)]

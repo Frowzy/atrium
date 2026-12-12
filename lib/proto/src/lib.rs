@@ -558,3 +558,48 @@ mod tests {
         }
     }
 }
+
+/// A Weft skill in its own process (weftrun) and the broker that started
+/// it. The broker sends START; the runner asks FIND, CONTENT and ARG of the
+/// broker (which answers from the Vault through the skill's capabilities)
+/// and ends with DONE or STOPPED.
+pub mod skill {
+    /// SOURCE, TODAY, FUEL, ALLOC.
+    pub const START: u8 = 0xB0;
+    /// TYPE, PROGRAM → OBJS (OBJ*) or FAILED.
+    pub const FIND: u8 = 0xB1;
+    /// ID → TEXT or FAILED.
+    pub const CONTENT: u8 = 0xB2;
+    /// NAME → TEXT, or NONE.
+    pub const ARG: u8 = 0xB3;
+    /// VALUE (as shown), WRITE*, READ (u64s), FUEL.
+    pub const DONE: u8 = 0xB4;
+    /// LINE, COL, CODE, MSG, HINT.
+    pub const STOPPED: u8 = 0xB5;
+    pub const OBJS: u8 = 0xB6;
+    pub const TEXT_REPLY: u8 = 0xB7;
+    pub const NONE: u8 = 0xB8;
+    pub const FAILED: u8 = 0xBF;
+
+    pub const SOURCE: u8 = 1;
+    pub const TODAY: u8 = 2;
+    pub const FUEL: u8 = 3;
+    pub const ALLOC: u8 = 4;
+    pub const TYPE: u8 = 5;
+    pub const PROGRAM: u8 = 6;
+    pub const ID: u8 = 7;
+    pub const NAME: u8 = 8;
+    pub const TEXT: u8 = 9;
+    pub const OBJ: u8 = 10;
+    pub const VALUE: u8 = 11;
+    pub const WRITE: u8 = 12;
+    pub const READ: u8 = 13;
+    pub const LINE: u8 = 14;
+    pub const COL: u8 = 15;
+    pub const CODE: u8 = 16;
+    pub const MSG: u8 = 17;
+    pub const HINT: u8 = 18;
+    pub const VERSION: u8 = 19;
+    pub const KEY: u8 = 20;
+    pub const PROP: u8 = 21;
+}

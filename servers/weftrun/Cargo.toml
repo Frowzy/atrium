@@ -1,0 +1,15 @@
+[package]
+name = "weftrun"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rt = { path = "../../lib/rt" }
+weft = { path = "../../lib/weft" }
+proto = { path = "../../lib/proto" }
+
+[[bin]]
+name = "weftrun"
+test = false
+bench = false

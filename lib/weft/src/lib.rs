@@ -36,6 +36,7 @@ pub mod native;
 pub mod num;
 mod parse;
 mod run;
+pub mod wire;
 #[cfg(test)]
 mod tests;
 

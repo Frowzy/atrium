@@ -50,9 +50,11 @@ pub fn spawn(
     image: &[u8],
     handles: Vec<(&str, Handle)>,
     config: Vec<(&str, Vec<u8>)>,
+    may_load_code: bool,
 ) -> Result<Arc<Process>, &'static str> {
     let elf = Elf::parse(image).map_err(|_| "not a valid x86-64 ELF executable")?;
     let process = Process::new(name);
+    process.may_load_code.store(may_load_code, core::sync::atomic::Ordering::SeqCst);
 
     for seg in elf.load_segments() {
         let start = seg.vaddr & !0xFFF;

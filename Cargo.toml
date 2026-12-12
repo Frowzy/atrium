@@ -20,6 +20,7 @@ members = [
     "servers/mediad",
     "servers/warden",
     "servers/usbd",
+    "servers/weftrun",
     "lib/elf",
     "lib/fat",
     "lib/media",

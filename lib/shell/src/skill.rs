@@ -15,6 +15,25 @@ use alloc::vec::Vec;
 /// What one run may cost: about a second of interpreted work.
 pub const LIMITS: weft::Limits = weft::Limits { fuel: 20_000_000, alloc: 64 << 20 };
 
+/// Runs a checked skill against a host. In Atrium the broker installs one
+/// that runs each skill as native code in a process of its own; without
+/// one (host tests, the simulator) skills run on the interpreter here.
+pub type Runner = fn(&weft::Skill, &str, &mut dyn weft::Host, weft::Limits) -> Result<weft::Outcome, weft::Error>;
+
+static RUNNER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_runner(r: Runner) {
+    RUNNER.store(r as usize, core::sync::atomic::Ordering::SeqCst);
+}
+
+fn runner() -> Runner {
+    match RUNNER.load(core::sync::atomic::Ordering::SeqCst) {
+        0 => |s, _, h, l| weft::run(s, h, l),
+        // SAFETY: only set_runner stores here, from a Runner.
+        p => unsafe { core::mem::transmute::<usize, Runner>(p) },
+    }
+}
+
 /// The Vault as one skill sees it.
 struct VaultHost<'a> {
     store: &'a mut dyn Store,
@@ -168,7 +187,7 @@ impl Shell {
         };
         let reads: Vec<String> = skill.reads().into_iter().map(String::from).collect();
         let mut host = VaultHost { store, reads, today: today.into(), args: args.to_vec(), seen: BTreeSet::new(), external: false, rows: Vec::new() };
-        let result = weft::run(&skill, &mut host, LIMITS);
+        let result = runner()(&skill, src, &mut host, LIMITS);
         let (external, rows) = (host.external, core::mem::take(&mut host.rows));
         if external && agent != "person" {
             self.tainted = true;

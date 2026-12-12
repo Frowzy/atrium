@@ -40,6 +40,8 @@ pub mod nr {
     pub const PCI_INFO: u64 = 54;
     pub const IO_IN: u64 = 55;
     pub const IO_OUT: u64 = 56;
+    pub const SPAWN: u64 = 60;
+    pub const CODE_LOAD: u64 = 61;
 }
 
 /// Raw system call; returns (rax, rdx).
@@ -214,6 +216,18 @@ pub fn wait(handles: &[Handle], timeout_us: Option<u64>) -> Result<usize> {
     let ids: Vec<u64> = handles.iter().map(|h| h.0).collect();
     let t = timeout_us.unwrap_or(u64::MAX);
     check(syscall(nr::WAIT, ids.as_ptr() as u64, ids.len() as u64, t, 0, 0)).map(|(i, _)| i as usize)
+}
+
+// -------------------------------------------------------------------- processes
+
+/// Starts a process from a launcher's image, handing it `ch` (as "host").
+pub fn spawn(launcher: Handle, ch: Handle) -> Result<u64> {
+    check(syscall(nr::SPAWN, launcher.0, ch.0, 0, 0, 0)).map(|(pid, _)| pid)
+}
+
+/// Makes `code` executable: Keel copies it into fresh read+execute pages.
+pub fn code_load(code: &[u8]) -> Result<*const u8> {
+    check(syscall(nr::CODE_LOAD, code.as_ptr() as u64, code.len() as u64, 0, 0, 0)).map(|(a, _)| a as *const u8)
 }
 
 // -------------------------------------------------------------------- memory

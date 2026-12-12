@@ -53,7 +53,7 @@ fn device_handle(d: &Arc<PciDevice>) -> Option<Handle> {
 
 fn start_one(bundle: &[BundleEntry], name: &str, handles: Vec<(&str, Handle)>, config: Vec<(&str, Vec<u8>)>) {
     match find(bundle, name) {
-        Some(e) => match loader::spawn(name, e.data, handles, config) {
+        Some(e) => match loader::spawn(name, e.data, handles, config, false) {
             Ok(p) => kprintln!("started {name} (pid {})", p.pid),
             Err(err) => kprintln!("cannot start {name}: {err}"),
         },
@@ -166,6 +166,10 @@ pub fn start(info: &BootInfo, devices: &[Arc<PciDevice>], sys: SysInfo) {
             // after the Seal, can ask mediad for them.
             if disks.len() > 1 || xhci.is_some() {
                 warden.push(("media", export_warden));
+            }
+            // Skills run in processes of their own, started from weftrun.
+            if let Some(e) = find(&bundle, "weftrun") {
+                warden.push(("skills", Handle::new(Object::Launcher { name: e.name, image: e.data }, rights::ALL)));
             }
             let wcfg = vec![("boot.key", sys.boot_key.to_vec()), ("boot.image", sys.image.clone().into_bytes())];
             start_one(&bundle, "warden", warden, wcfg);
