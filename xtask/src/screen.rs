@@ -26,6 +26,16 @@ pub fn card(v: &shell::view::View) -> Card {
             c.table = Some(Table { cols: vec!["".into()], rows: text.lines().map(|l| vec![l.to_string()]).collect(), footer: None });
         }
     }
+    // An app's card ends with its actions, as the broker draws it.
+    if !v.actions.is_empty() {
+        let a = format!("{}: {}", v.title.to_lowercase(), v.actions.join(" · "));
+        if let Some(t) = c.table.as_mut() {
+            t.footer = Some(match t.footer.take() {
+                Some(f) => format!("{f}   {a}"),
+                None => a,
+            });
+        }
+    }
     c
 }
 

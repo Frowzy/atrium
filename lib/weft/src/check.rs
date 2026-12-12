@@ -12,10 +12,10 @@ fn err(pos: Pos, msg: &str, hint: &str) -> Error {
 }
 
 /// Every builtin function, for messages and suggestions.
-pub const BUILTINS: [&str; 33] = [
+pub const BUILTINS: [&str; 34] = [
     "len", "text", "num", "is_num", "round", "abs", "floor", "min", "max", "sum", "lines", "words", "split", "join", "trim", "lower", "upper",
     "contains", "starts_with", "ends_with", "replace", "slice", "range", "sort", "reverse", "keys", "has", "map", "today", "is_date", "date_add",
-    "days_between", "weekday",
+    "days_between", "weekday", "arg",
 ];
 
 fn distance(a: &str, b: &str) -> usize {
@@ -453,6 +453,7 @@ impl Checker<'_> {
             "keys" if n == 1 && matches!(t(0), Map(_)) => list(Text),
             "has" if n == 2 && matches!(t(0), Map(_)) && t(1) == Text => Bool,
             "today" if n == 0 => Text,
+            "arg" if sig(&[Text]) => Text,
             "date_add" if sig(&[Text, Num]) => Text,
             "days_between" if sig(&[Text, Text]) => Num,
             _ => {
@@ -470,6 +471,7 @@ impl Checker<'_> {
                     "sort" => "sort(list of num or text)",
                     "has" => "has(map, key); objects use o.has(key)",
                     "date_add" => "date_add(date, days)",
+                    "arg" => "arg(\"field\"): what the person typed in that field of an app's form",
                     "days_between" => "days_between(from date, to date)",
                     _ => "",
                 };
@@ -498,6 +500,9 @@ fn returns(stmts: &[Stmt]) -> bool {
 
 pub fn check(prog: &Program) -> Result<(), Error> {
     for f in &prog.funcs {
+        if BUILTINS.contains(&f.name.as_str()) {
+            return Err(err(f.pos, &alloc::format!("'{}' is a builtin's name", f.name), "choose another name"));
+        }
         let mut c = Checker { prog, scopes: alloc::vec![Vec::new()], ret: f.ret.clone(), loops: 0 };
         for (name, t) in &f.params {
             if f.skill && !matches!(t, Type::Read(_) | Type::Change(_)) {
@@ -505,7 +510,7 @@ pub fn check(prog: &Program) -> Result<(), Error> {
             }
             c.declare(name, t.clone(), f.pos)?;
         }
-        if f.skill && matches!(f.ret, Type::Read(_) | Type::Change(_)) || matches!(f.ret, Type::Read(_) | Type::Change(_)) {
+        if matches!(f.ret, Type::Read(_) | Type::Change(_)) {
             return Err(err(f.pos, "capabilities can't be returned", ""));
         }
         c.block(&f.body)?;

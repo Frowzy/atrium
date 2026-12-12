@@ -588,6 +588,13 @@ impl<'a> Machine<'a> {
             }
             "map" => Value::Map(BTreeMap::new()),
             "today" => Value::Text(self.host.today()),
+            "arg" => {
+                let name = text(0, &v);
+                match self.host.arg(&name) {
+                    Some(a) => Value::Text(a),
+                    None => return Err(rt(pos, &alloc::format!("no '{name}' was given"), "arg() reads a field of an app's form; run the skill from its app")),
+                }
+            }
             "date_add" => {
                 let d = date(&text(0, &v))? + int(numv(1, &v))?;
                 Value::Text(crate::date::iso(d))

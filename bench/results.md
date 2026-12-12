@@ -3,7 +3,7 @@
 60 tasks over the 500-file corpus. Read bench/README.md before quoting any number: Claude's part is an **oracle** (the program a competent model would write), so Atrium's scores are upper bounds; times are **KLM-GOMS estimates** with an **assumed** 3.0 s per model call.
 
 Import strategies:
-- **v1 heuristics**: 500 files in 24 ms → 135 receipts, 120 photos, 115 documents, 110 notes, 20 pdfs.
+- **v1 heuristics**: 500 files in 25 ms → 135 receipts, 120 photos, 115 documents, 110 notes, 20 pdfs.
 - **v2 tolerant heuristics**: 500 files in 29 ms → 200 receipts, 120 photos, 110 notes, 50 documents, 20 statements.
 - **oracle enrichment (ceiling)**: 500 files in 30 ms → 220 receipts, 120 notes, 100 photos, 40 documents, 20 statements.
 
@@ -12,18 +12,18 @@ Import strategies:
 | | tasks done right | median time (s) | mean steps | mean keystrokes | model calls | Seal prompts | undo restores exactly |
 |---|---|---|---|---|---|---|---|
 | Folder-and-apps baseline (modelled) | 40/60 (0 unsupported) | 31.6 | 26.7 | 107 | — | — | n/a |
-| Atrium, v1 heuristics | 29/60 (8 unsupported) | 16.6 | 1.3 | 40 | 52 | 3 | 13/13 |
-| Atrium, v2 tolerant heuristics | 35/60 (8 unsupported) | 16.6 | 1.3 | 40 | 52 | 3 | 13/13 |
-| Atrium, oracle enrichment (ceiling) | 51/60 (7 unsupported) | 16.6 | 1.3 | 40 | 53 | 3 | 13/13 |
+| Atrium, v1 heuristics | 32/60 (5 unsupported) | 16.3 | 1.3 | 40 | 55 | 3 | 14/14 |
+| Atrium, v2 tolerant heuristics | 38/60 (5 unsupported) | 16.3 | 1.3 | 40 | 55 | 3 | 14/14 |
+| Atrium, oracle enrichment (ceiling) | 54/60 (4 unsupported) | 16.6 | 1.3 | 40 | 56 | 3 | 14/14 |
 
-Atrium, v1 heuristics: 8 of 52 supported tasks were answered on the machine with no model call (Reflex, lenses, the editor, the timeline).
+Atrium, v1 heuristics: 9 of 55 supported tasks were answered on the machine with no model call (Reflex, lenses, the editor, the timeline).
 
 ### Done right, by category
 
 | category | tasks | baseline | Atrium v1 | Atrium v2 | Atrium oracle |
 |---|---|---|---|---|---|
 | aggregate | 8 | 4 | 0 | 2 | 7 |
-| app | 3 | 3 | 0 | 0 | 0 |
+| app | 3 | 3 | 3 | 3 | 3 |
 | compute | 3 | 1 | 1 | 1 | 3 |
 | find | 8 | 8 | 8 | 8 | 8 |
 | gather | 10 | 4 | 4 | 7 | 10 |
@@ -38,16 +38,16 @@ Atrium, v1 heuristics: 8 of 52 supported tasks were answered on the machine with
 
 ### What went back to the model
 
-Across all read programs (first import strategy), tool results totalled **7.8 KB** of summaries; returning every selected row as JSON, as a conventional function-call API would, totals **164.6 KB** (21× more).
+Across all read programs (first import strategy), tool results totalled **8.2 KB** of summaries; returning every selected row as JSON, as a conventional function-call API would, totals **164.6 KB** (20× more).
 
 ### Latency sensitivity (median seconds, tasks both sides support)
 
 | model latency per call | baseline | Atrium (v1 heuristics) |
 |---|---|---|
-| 1.0 s | 40.4 | 14.3 |
-| 3.0 s | 40.4 | 16.6 |
-| 6.0 s | 40.4 | 19.6 |
-| 10.0 s | 40.4 | 23.6 |
+| 1.0 s | 31.6 | 14.3 |
+| 3.0 s | 31.6 | 16.3 |
+| 6.0 s | 31.6 | 19.3 |
+| 10.0 s | 31.6 | 23.3 |
 
 ## Per task
 
@@ -107,9 +107,9 @@ Across all read programs (first import strategy), tool results totalled **7.8 KB
 | C01 compute | turn the workout logs in my notes into habit entries | ✓ 100%/100% 183 21 | ✓ 100%/100% 21 ↺ | ✓ 100%/100% 21 ↺ | ✓ 100%/100% 21 ↺ |
 | C02 compute | add the dollar amount to each Lisbon trip receipt, at 1.08 dollars to the euro | ✗ 100%/31% 96 16 | ✗ 86%/75% 31 ↺ | ✗ 100%/94% 31 ↺ | ✓ 100%/100% 31 ↺ |
 | C03 compute | flag receipts that cost more than twice the usual at that merchant as unusual | ✗ 100%/67% 771 256 | ✗ 43%/50% 28 ↺ | ✗ 71%/83% 28 ↺ | ✓ 100%/100% 28 ↺ |
-| P01 app | make me a habit tracker | ✓ 100%/100% 14 5 | — needs apps (M3.3) | — needs apps (M3.3) | — needs apps (M3.3) |
-| P02 app | (the person uses the habit tracker's "log" action: workout, 5 km run) | ✓ 100%/100% 19 5 | — needs apps (M3.3): @app Habits log name=workout detail="5 km run" | — needs apps (M3.3): @app Habits log name=workout detail="5 km run" | — needs apps (M3.3): @app Habits log name=workout detail="5 km run" |
-| P03 app | add a streak counter to my habit tracker | ✓ 100%/100% 4 1 | — needs apps (M3.3) | — needs apps (M3.3) | — needs apps (M3.3) |
+| P01 app | make me a habit tracker | ✓ 100%/100% 14 5 | ✓ 100%/100% 12 | ✓ 100%/100% 12 | ✓ 100%/100% 12 |
+| P02 app | (the person uses the habit tracker's "log" action: workout, 5 km run) | ✓ 100%/100% 19 5 | ✓ 100%/100% 10 ↺ | ✓ 100%/100% 10 ↺ | ✓ 100%/100% 10 ↺ |
+| P03 app | add a streak counter to my habit tracker | ✓ 100%/100% 4 1 | ✓ 100%/100% 20 | ✓ 100%/100% 20 | ✓ 100%/100% 20 |
 | S01 schedule | every Monday morning, file the previous week's taxi receipts under transport | ✓ 100%/100% 84 36 | — needs Tasks (M3.4): @clock 2026-12-07T09:00 | — needs Tasks (M3.4): @clock 2026-12-07T09:00 | — needs Tasks (M3.4): @clock 2026-12-07T09:00 |
 | S02 schedule | show me what's scheduled | ✓ 100%/100% 4 1 | — needs Tasks (M3.4) | — needs Tasks (M3.4) | — needs Tasks (M3.4) |
 | S03 schedule | stop filing taxi receipts automatically | ✓ 100%/100% 8 4 | — needs Tasks (M3.4): @clock 2026-12-14T09:00 | — needs Tasks (M3.4): @clock 2026-12-14T09:00 | — needs Tasks (M3.4): @clock 2026-12-14T09:00 |

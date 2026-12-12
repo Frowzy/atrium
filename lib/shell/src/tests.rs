@@ -622,3 +622,103 @@ fn a_skill_that_reads_external_content_needs_the_seal_to_change_things() {
     let out = sh.run_skill(&mut v, src, "claude", "2026-12-01", 1);
     assert!(matches!(&out, Outcome::NeedsApproval { reason, .. } if reason.contains("external")), "{out:?}");
 }
+
+fn habits_app(sh: &mut Shell, v: &mut Vault<Ram>, view: &str) -> Outcome {
+    let input = web::json::parse(&alloc::format!(
+        r#"{{"title": "Habits", "view": "{view}", "actions": [
+            {{"name": "log", "fields": ["name", "detail"], "run": "create habit set name={{name}}, date={{today}}, detail={{detail}}"}},
+            {{"name": "drop", "fields": ["name"], "run": "delete habit where name = {{name}}"}}]}}"#
+    ))
+    .unwrap();
+    tools::run(sh, v, "app_save", &input, 1)
+}
+
+#[test]
+fn an_app_is_made_used_without_the_model_and_undone() {
+    let mut v = sample();
+    let mut desk = desk::Desk::open(&mut v).unwrap();
+    desk.active().today = "2026-12-01".into();
+    let out = habits_app(desk.active(), &mut v, "habit sort date | table date name detail");
+    assert!(matches!(&out, Outcome::Applied { summary, .. } if summary.contains("make the app “Habits” (actions: log, drop)")), "{out:?}");
+    let app = &desk.active().canvas[0];
+    assert_eq!((app.title.as_str(), app.actions.clone()), ("Habits", vec!["log(name, detail)".to_string(), "drop(name)".into()]));
+    // The person logs a workout: positional values, the last takes the rest.
+    let out = desk.local(&mut v, "habits log workout 5 km run", "person", 2).unwrap();
+    let Outcome::Applied { cause, .. } = &out else { panic!("{out:?}") };
+    let h = v.rows(Some("habit")).unwrap();
+    assert_eq!((h[0].prop("date"), h[0].prop("detail")), (Some("2026-12-01"), Some("5 km run")));
+    assert!(matches!(&desk.active().canvas[0].body, Body::Table { rows, .. } if rows.len() == 1));
+    assert_eq!(desk.active().journal.entries.last().unwrap().agent, "app Habits");
+    // Values are quoted in: they can't change the program's shape.
+    let out = desk.local(&mut v, "Habits log name=read x, date=1999-01-01", "person", 3).unwrap();
+    assert!(matches!(out, Outcome::Applied { .. }), "{out:?}");
+    let h = v.rows(Some("habit")).unwrap();
+    assert!(h.iter().all(|r| r.prop("date") == Some("2026-12-01")), "{h:?}");
+    assert!(h.iter().any(|r| r.prop("detail") == Some("x, date=1999-01-01")), "{h:?}");
+    let p = app::bind("create habit set detail={d}", &[("d".into(), "x\", date=1999".into())], "2026-12-01").unwrap();
+    assert_eq!(query::parse(&p).unwrap().write, Some(Write::Create("habit".into(), vec![("detail".into(), "x\", date=1999".into())], None)));
+    // The app acts under the delegation: a delete still asks.
+    assert!(matches!(desk.local(&mut v, "habits drop workout", "person", 4), Some(Outcome::NeedsApproval { .. })));
+    desk.active().reject();
+    // Mistakes come back as errors, without the model.
+    assert!(matches!(desk.local(&mut v, "habits jog", "person", 5), Some(Outcome::Error(e)) if e.contains("log(name, detail)")));
+    assert!(matches!(desk.local(&mut v, "habits log", "person", 5), Some(Outcome::Error(e)) if e.contains("name is missing")));
+    // Undo is by cause, as for anything else.
+    assert!(matches!(desk.active().undo(&mut v, Some(cause), 6), Outcome::Undone { reverted: 1, .. }));
+    assert_eq!(v.rows(Some("habit")).unwrap().len(), 1);
+}
+
+
+#[test]
+fn changing_an_app_is_a_new_version_and_it_survives_a_reboot() {
+    let mut v = sample();
+    let mut sh = Shell::new("ws");
+    sh.today = "2026-12-01".into();
+    habits_app(&mut sh, &mut v, "habit sort date | table date name detail");
+    for d in ["2026-11-29", "2026-11-30"] {
+        sh.run(&mut v, &alloc::format!("create habit set name=workout, date={d}"), "person", None, false, 2);
+    }
+    let id = v.rows(Some(app::APP_TYPE)).unwrap()[0].id;
+    let out = habits_app(&mut sh, &mut v, "habit | group name streak date");
+    let Outcome::Applied { cause, summary, .. } = &out else { panic!("{out:?}") };
+    assert!(summary.starts_with("change the app"), "{summary}");
+    let apps = v.rows(Some(app::APP_TYPE)).unwrap();
+    assert_eq!((apps.len(), apps[0].id), (1, id));
+    assert!(matches!(&sh.canvas[0].body, Body::Table { rows, .. } if rows.iter().flatten().any(|c| c == "2 days")), "{:?}", sh.canvas[0].body);
+    // After a reboot it is back on the canvas, with its actions.
+    let mut again = Shell::new("ws");
+    assert_eq!(again.restore(&mut v), 1);
+    assert_eq!(again.canvas[0].actions.len(), 2);
+    // One undo puts the old app back.
+    assert!(matches!(sh.undo(&mut v, Some(cause), 3), Outcome::Undone { reverted: 1, .. }));
+    assert_eq!(v.rows(Some(app::APP_TYPE)).unwrap()[0].prop("program"), Some("habit sort date | table date name detail"));
+}
+
+#[test]
+fn apps_are_checked_before_they_are_saved() {
+    let check = |view: &str, run: &str| app::validate(view, &app::parse_actions(&alloc::format!("a(x): {run}")));
+    assert!(check("habit", "create habit set x={x}").is_ok());
+    assert!(check("habit", "create habit set x={y}").unwrap_err().contains("{y}"));
+    assert!(check("delete habit", "create habit set x={x}").unwrap_err().contains("read program"));
+    assert!(check("habit", "habit | count").unwrap_err().contains("changes things"));
+    assert!(check("habit", "export habit").unwrap_err().contains("exports"));
+    assert!(check("habit", "skill s() -> num {\n  return lenn(\"x\")\n}").unwrap_err().contains("did you mean len?"));
+    // Multi-line skills survive the property format.
+    let acts = app::parse_actions("a(x): skill s(out: Change<habit>) {\n    out.create({name: arg(\"x\")})\n}\nb(): delete habit");
+    assert_eq!(acts.len(), 2);
+    assert!(acts[0].is_skill() && acts[0].run.ends_with('}'));
+    assert_eq!(app::parse_actions(&app::format_actions(&acts)), acts);
+}
+
+#[test]
+fn an_action_can_be_a_skill() {
+    let mut v = sample();
+    let mut desk = desk::Desk::open(&mut v).unwrap();
+    desk.active().today = "2026-12-01".into();
+    let skill = "skill log_many(out: Change<habit>) -> num {\n  let n = 0\n  for w in split(arg(\"names\"), \",\") {\n    out.create({name: trim(w), date: today()})\n    n = n + 1\n  }\n  return n\n}";
+    let actions = vec![app::Action { name: "log".into(), fields: vec!["names".into()], run: skill.into() }];
+    let out = desk.active().save_app(&mut v, "Habits", "habit | table name date", &actions, "claude", 1);
+    assert!(matches!(out, Outcome::Applied { .. }), "{out:?}");
+    let out = desk.local(&mut v, "habits log run, read, stretch", "person", 2).unwrap();
+    assert!(matches!(&out, Outcome::Applied { objects: 3, .. }), "{out:?}");
+}

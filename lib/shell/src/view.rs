@@ -33,6 +33,8 @@ pub struct View {
     pub lens: Option<u64>,
     /// The editor's caret (line, column) while the person edits this view.
     pub caret: Option<(usize, usize)>,
+    /// For an app: its actions, as "log(name, detail)".
+    pub actions: Vec<String>,
 }
 
 /// How many items `| read` hands the model, and how much of each.
@@ -68,6 +70,7 @@ pub fn build(p: &Program, src: &str, rows: &[&Row], title: Option<&str>, content
         texts: Vec::new(),
         lens: None,
         caret: None,
+        actions: Vec::new(),
     };
     for stage in &p.stages {
         match stage {

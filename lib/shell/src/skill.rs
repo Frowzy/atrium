@@ -20,6 +20,8 @@ struct VaultHost<'a> {
     store: &'a mut dyn Store,
     reads: Vec<String>,
     today: String,
+    /// The fields of an app's form, when the skill is an app's action.
+    args: Vec<(String, String)>,
     /// Objects the skill was handed: only their content can be read.
     seen: BTreeSet<u64>,
     external: bool,
@@ -68,6 +70,9 @@ impl weft::Host for VaultHost<'_> {
     }
     fn today(&self) -> String {
         self.today.clone()
+    }
+    fn arg(&self, name: &str) -> Option<String> {
+        self.args.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
     }
 }
 
@@ -152,12 +157,17 @@ impl Shell {
     /// nothing puts its result on the canvas; one that does is mediated
     /// and applied (or held for the Seal) as one change.
     pub fn run_skill(&mut self, store: &mut dyn Store, src: &str, agent: &str, today: &str, time: u64) -> Outcome {
+        self.run_skill_with(store, src, agent, today, &[], time)
+    }
+
+    /// Runs a skill with the fields of an app's form (read with `arg`).
+    pub fn run_skill_with(&mut self, store: &mut dyn Store, src: &str, agent: &str, today: &str, args: &[(String, String)], time: u64) -> Outcome {
         let skill = match weft::compile(src) {
             Ok(s) => s,
             Err(e) => return Outcome::Error(format!("the skill does not compile: {}", explain(src, &e))),
         };
         let reads: Vec<String> = skill.reads().into_iter().map(String::from).collect();
-        let mut host = VaultHost { store, reads, today: today.into(), seen: BTreeSet::new(), external: false, rows: Vec::new() };
+        let mut host = VaultHost { store, reads, today: today.into(), args: args.to_vec(), seen: BTreeSet::new(), external: false, rows: Vec::new() };
         let result = weft::run(&skill, &mut host, LIMITS);
         let (external, rows) = (host.external, core::mem::take(&mut host.rows));
         if external && agent != "person" {
@@ -178,6 +188,7 @@ impl Shell {
                 texts: Vec::new(),
                 lens: None,
                 caret: None,
+                actions: Vec::new(),
             };
             self.show(v.clone());
             return Outcome::Shown(v);

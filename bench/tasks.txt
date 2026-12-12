@@ -494,7 +494,7 @@ base: go Receipts/2025/*, Receipts/2026/*; open; sheet merchant, amount; group; 
 
 [P01] app
 say: make me a habit tracker
-atrium: unsupported: needs apps (M3.3)
+atrium: tool app_save {"title": "Habits", "view": "habit sort date desc | table date name detail", "actions": [{"name": "log", "fields": ["name", "detail"], "run": "create habit set name={name}, date={today}, detail={detail}"}]}
 truth: habit
 score: exists app where title ~ habit = 1
 base: app; create 12
@@ -502,7 +502,8 @@ base: app; create 12
 [P02] app
 say: (the person uses the habit tracker's "log" action: workout, 5 km run)
 setup: create habit set name=workout, date=2026-11-30, detail="cycle 20 km"
-atrium: unsupported: needs apps (M3.3): @app Habits log name=workout detail="5 km run"
+learn: make me a habit tracker => tool app_save {"title": "Habits", "view": "habit sort date desc | table date name detail", "actions": [{"name": "log", "fields": ["name", "detail"], "run": "create habit set name={name}, date={today}, detail={detail}"}]}
+atrium: @say habits log workout "5 km run"
 truth: habit
 score: exists habit where date = 2026-12-01 = 1
 recover: yes
@@ -512,7 +513,8 @@ base: app; create 30
 say: add a streak counter to my habit tracker
 setup: create habit set name=workout, date=2026-11-29, detail="run 5 km"
 setup: create habit set name=workout, date=2026-11-30, detail="cycle 20 km"
-atrium: unsupported: needs apps (M3.3)
+learn: make me a habit tracker => tool app_save {"title": "Habits", "view": "habit sort date desc | table date name detail", "actions": [{"name": "log", "fields": ["name", "detail"], "run": "create habit set name={name}, date={today}, detail={detail}"}]}
+atrium: app where title ~ habit | table title program actions ;; tool app_save {"title": "Habits", "view": "habit | group name streak date", "actions": [{"name": "log", "fields": ["name", "detail"], "run": "create habit set name={name}, date={today}, detail={detail}"}]}
 truth: habit
 score: cell 2 days
 base: app; scan

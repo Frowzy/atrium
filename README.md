@@ -27,7 +27,7 @@ anything outside this workspace. The only external code in the image is Rust's
 | `servers/netd` | virtio-net driver + the TCP/IP stack, socket service over a channel |
 | `lib/vault`, `servers/vaultd` | Vault v1: log-structured, versioned objects with provenance, conflict-aware revert by cause, on virtio-blk |
 | `lib/fat`, `lib/media`, `servers/mediad` | FAT12/16/32 reading and writing (checked with fsck.fat and mtools); what an imported file *is* (v1/v2 heuristics, model enrichment); import from the stick, and approved exports onto it |
-| `lib/shell` | The shell core, sans-IO: the Vault query language, views, changesets, broker policy and journal, Reflex, Claude's three tools |
+| `lib/shell` | The shell core, sans-IO: the Vault query language, views, changesets, broker policy and journal, Reflex, apps (kept views with actions), Claude's four tools |
 | `lib/weft` | Weft, the language Claude writes skills in: lexer, parser, type checker, reference interpreter (exact decimals, fuel, capabilities as parameters); see docs/m3.md |
 | `servers/warden` | The broker: the only holder of the Vault channel. Runs the shell core, the delegation policy, taint and the effects journal; draws the Seal and canvas; receives the consent chord |
 | `servers/conductor` | The Claude runtime: Prompt, warm TLS link, streaming Messages API with the tool loop. No Vault capability: it asks the broker |

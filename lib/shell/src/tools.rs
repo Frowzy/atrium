@@ -1,4 +1,4 @@
-//! Claude's interface to the shell: three tools, a schema summary and the
+//! Claude's interface to the shell: four tools, a schema summary and the
 //! system prompt that teaches the query language.
 
 use crate::{Outcome, Row, Shell, Store};
@@ -26,7 +26,12 @@ Views: table k1 k2 ... | list [k] | grid | count | total k | group k [total k] [
   (up to 20, excerpts): use it when you must judge items one by one, then change them with ; statements.
 Lenses: views the person kept (type lens: title, program, pinned). Change one with
   update lens where title = \"...\" set program=\"...\" and it updates on their screen.
-Quote values with spaces: merchant = \"Café Lisboa\".";
+Quote values with spaces: merchant = \"Café Lisboa\".
+Apps (app_save): a kept view plus actions, for things the person will do again (\"make me a habit tracker\").
+  An action is a form: fields the person fills in, and a write program with {field} and {today} slots
+  (create habit set name={name}, date={today}, detail={detail}), or a Weft skill reading arg(\"field\").
+  The person runs it by typing the app's title, the action and the values: habits log workout \"5 km run\".
+  To change an app, read it (app where title = Habits | table title program actions), then app_save it again.";
 
 /// Weft, for what the query language can't say: logic per item, arithmetic,
 /// parsing text into objects. Kept short: it lives in the cached prompt.
@@ -82,6 +87,42 @@ pub fn tool_defs() -> Value {
             ("input_schema", schema(vec![("program", prop("A write program in the Vault query language"))], vec!["program"])),
         ]),
         Value::obj(vec![
+            ("name", "app_save".into()),
+            (
+                "description",
+                "Make an app, or change the one with this title: a kept view plus actions the person runs from the Prompt \
+                 without you. Saved as one undoable change; changing an app keeps its old version."
+                    .into(),
+            ),
+            (
+                "input_schema",
+                schema(
+                    vec![
+                        ("title", prop("A short name; the person types it to run an action, e.g. Habits")),
+                        ("view", prop("A read program in the Vault query language: what the app shows")),
+                        (
+                            "actions",
+                            Value::obj(vec![
+                                ("type", "array".into()),
+                                (
+                                    "items",
+                                    schema(
+                                        vec![
+                                            ("name", prop("One word, e.g. log")),
+                                            ("fields", Value::obj(vec![("type", "array".into()), ("items", Value::obj(vec![("type", "string".into())]))])),
+                                            ("run", prop("A write program with {field} and {today} slots, or a Weft skill that reads arg(\"field\")")),
+                                        ],
+                                        vec!["name", "fields", "run"],
+                                    ),
+                                ),
+                            ]),
+                        ),
+                    ],
+                    vec!["title", "view", "actions"],
+                ),
+            ),
+        ]),
+        Value::obj(vec![
             ("name", "run_skill".into()),
             (
                 "description",
@@ -125,6 +166,13 @@ After a tool call, answer in one short plain sentence. Today is {today}.\n\n{LAN
 
 /// Runs a tool call. Returns the outcome (for the canvas and the journal).
 pub fn run(shell: &mut Shell, store: &mut dyn Store, name: &str, input: &Value, time: u64) -> Outcome {
+    if name == "app_save" {
+        let (Some(title), Some(view)) = (input.str("title"), input.str("view")) else { return Outcome::Error(String::from("app_save needs a title and a view")) };
+        return match crate::app::actions_from_json(input.get("actions")) {
+            Ok(actions) => shell.save_app(store, title, view, &actions, "claude", time),
+            Err(e) => Outcome::Error(String::from(e)),
+        };
+    }
     if name == "run_skill" {
         let Some(src) = input.str("source") else { return Outcome::Error(String::from("missing \"source\"")) };
         let today = shell.today.clone();

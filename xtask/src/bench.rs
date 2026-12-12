@@ -18,7 +18,7 @@
 //!   It never misjudges a file it opens: human slips are not modelled.
 
 use crate::sim::{self, Import, SimVault};
-use shell::view::Body;
+use shell::view::{Body, View};
 use shell::desk::Desk;
 use shell::{Outcome, Row, Store};
 use std::collections::{HashMap, HashSet};
@@ -362,6 +362,11 @@ fn approve(desk: &mut Desk, v: &mut SimVault) -> (Outcome, Vec<String>) {
 
 fn tool(desk: &mut Desk, v: &mut SimVault, p: &str) -> Outcome {
     desk.active().today = String::from(TODAY);
+    // `tool NAME {json}`: a tool call with its whole input (e.g. app_save).
+    if let Some((name, json)) = p.strip_prefix("tool ").and_then(|r| r.split_once(' ')) {
+        let input = web::json::parse(json).unwrap_or(web::json::Value::Null);
+        return shell::tools::run(desk.active(), v, name, &input, 10);
+    }
     if is_skill(p) {
         let input = web::json::Value::obj(vec![("source", p.into())]);
         return shell::tools::run(desk.active(), v, "run_skill", &input, 10);
@@ -378,6 +383,7 @@ fn tool(desk: &mut Desk, v: &mut SimVault, p: &str) -> Outcome {
 /// Returns the outcome and how many model calls it took.
 fn type_say(desk: &mut Desk, v: &mut SimVault, text: &str, oracle: &Oracle) -> (Option<Outcome>, usize) {
     desk.begin_turn(v, text);
+    desk.active().today = String::from(TODAY);
     if let Some(out) = desk.local(v, text, "reflex", 10) {
         return (Some(out), 0);
     }
@@ -395,6 +401,7 @@ fn type_say(desk: &mut Desk, v: &mut SimVault, text: &str, oracle: &Oracle) -> (
 fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<String, Truth>, latency: f64, oracle: &Oracle) -> (Run, SimVault) {
     let mut v = vault::Vault::open(sim::Ram(disk.to_vec()), 3).unwrap();
     let mut desk = Desk::open(&mut v).unwrap();
+    desk.active().today = String::from(TODAY);
     desk.active().record(&mut v, sim::IMPORT_CAUSE, "person", "import 500 files", 500, 0).unwrap();
     let mut run = Run { supported: true, ..Default::default() };
     for s in &task.setup {
@@ -415,6 +422,10 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
     run.steps = 1;
     run.keys = task.say.chars().count() + 1;
     let mut secs = M + run.keys as f64 * K + M; // decide, type, then read the result
+    if task.say.starts_with('(') {
+        // Not a request: a description of what the person does (the steps follow).
+        (run.steps, run.keys, secs) = (0, 0, 0.0);
+    }
     let mut last_view = None;
     let t0 = Instant::now();
     for a in &actions {
@@ -598,7 +609,9 @@ fn run_atrium(task: &Task, disk: &[u8], want: &HashSet<String>, truth: &HashMap<
                 ok &= p >= 0.999 && r >= 0.999;
             }
             Score::Cell(text) => {
-                ok &= last_view.as_ref().is_some_and(|view| matches!(&view.body, Body::Table { rows, .. } if rows.iter().flatten().any(|c| c == text)))
+                // What is on screen: the last view, or any card on the canvas (an app updates in place).
+                let has = |view: &View| matches!(&view.body, Body::Table { rows, .. } if rows.iter().flatten().any(|c| c == text));
+                ok &= last_view.as_ref().is_some_and(has) || desk.current().canvas.iter().any(has)
             }
             Score::Sum(prog, key, want_total) => {
                 let (_, rows) = select_paths(&mut v, prog).unwrap_or_default();

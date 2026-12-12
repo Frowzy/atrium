@@ -87,7 +87,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         acts = pick(ORACLE[said], body.get("system", "")) if said in ORACLE else None
         if acts is not None and done < len(acts) and not acts[done].startswith(("unsupported", "undo", "@")):
             program = acts[done]
-            if program.startswith("skill "):
+            if program.startswith("tool "):
+                # A tool call with its whole input: tool NAME {json}.
+                _, name, raw = program.split(" ", 2)
+                raw = json.dumps(json.loads(raw))
+            elif program.startswith("skill "):
                 # A Weft skill, kept in bench/skills/NAME.weft.
                 name = "run_skill"
                 with open(os.path.join(SKILLS, program[6:].strip() + ".weft"), encoding="utf-8") as f:

@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+pub mod app;
 pub mod broker;
 pub mod change;
 pub mod desk;
@@ -445,11 +446,12 @@ impl Shell {
     }
 
     /// This workstream's pinned lenses, as (id, title, program).
+    /// Apps count as lenses here: a kept view with actions.
     fn lenses(&self, store: &mut dyn Store) -> Vec<(u64, String, String)> {
         let ws = self.workstream.as_str();
-        let mut out: Vec<(u64, String, String)> = store
-            .rows(Some(LENS_TYPE))
-            .unwrap_or_default()
+        let mut rows = store.rows(Some(LENS_TYPE)).unwrap_or_default();
+        rows.extend(store.rows(Some(app::APP_TYPE)).unwrap_or_default());
+        let mut out: Vec<(u64, String, String)> = rows
             .into_iter()
             .filter(|r| r.prop("pinned") != Some("no"))
             .filter(|r| r.prop("workstream").unwrap_or(DEFAULT_WORKSTREAM) == ws)
@@ -466,6 +468,9 @@ impl Shell {
         let mut content = |id: u64| store.content(id).map(|c| String::from_utf8_lossy(&c).into_owned()).unwrap_or_default();
         let mut v = view::build(&p, program, &selected, Some(title), &mut content);
         v.lens = Some(id);
+        if let Some(r) = store.rows(Some(app::APP_TYPE)).ok()?.into_iter().find(|r| r.id == id) {
+            v.actions = app::parse_actions(r.prop("actions").unwrap_or("")).iter().map(app::Action::signature).collect();
+        }
         Some(v)
     }
 
@@ -535,7 +540,9 @@ impl Shell {
     /// the Vault, unpinned, so it can come back; the change is undoable).
     pub fn unpin(&mut self, store: &mut dyn Store, name: &str, time: u64) -> Option<Outcome> {
         let (id, title, _) = self.find_lens(store, name)?;
-        let version = store.rows(Some(LENS_TYPE)).ok()?.into_iter().find(|r| r.id == id)?.version;
+        let mut rows = store.rows(Some(LENS_TYPE)).ok()?;
+        rows.extend(store.rows(Some(app::APP_TYPE)).ok()?);
+        let version = rows.into_iter().find(|r| r.id == id)?.version;
         let cs = Changeset {
             program: String::new(),
             summary: format!("unpin “{title}”"),
@@ -734,7 +741,7 @@ impl Shell {
 }
 
 /// Types the shell keeps for itself (the conversation); `*` skips them.
-pub const SYSTEM_TYPES: [&str; 5] = ["message", broker::JOURNAL_TYPE, LENS_TYPE, WORKSTREAM_TYPE, PHRASE_TYPE];
+pub const SYSTEM_TYPES: [&str; 6] = ["message", broker::JOURNAL_TYPE, LENS_TYPE, app::APP_TYPE, WORKSTREAM_TYPE, PHRASE_TYPE];
 
 /// Workstreams: a goal with its own canvas, conversation, journal and policy.
 pub const WORKSTREAM_TYPE: &str = "workstream";

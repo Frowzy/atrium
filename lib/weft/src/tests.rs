@@ -251,6 +251,7 @@ fn errors_teach() {
     assert_eq!(e.code, "type");
     assert_eq!(fails("skill t() -> text { return \"a\" + 1 }").code, "type");
     assert_eq!(fails("fn f() {}").code, "syntax");
+    assert!(fails("skill split() -> num { return 1 }").msg.contains("builtin"));
     let e = fails("skill t() -> num { let xs = [1]\n return xs[3] }");
     assert_eq!((e.code, e.pos.line), ("runtime", 2));
 }
@@ -266,4 +267,12 @@ fn limits_hold() {
     let s = compile("fn f(n: num) -> num { return f(n + 1) }\nskill t() -> num { return f(0) }").unwrap();
     let e = run(&s, &mut mock(), Limits::default()).unwrap_err();
     assert!(e.code == "memory" || e.code == "runtime", "{e}");
+}
+
+#[test]
+fn args_come_from_the_host() {
+    let e = fails("skill t() -> text { return arg(\"name\") }");
+    assert_eq!(e.code, "runtime");
+    assert!(e.msg.contains("'name'"), "{e}");
+    assert_eq!(fails("skill t() -> text { return arg(1) }").code, "type");
 }

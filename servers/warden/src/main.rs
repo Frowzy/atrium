@@ -380,6 +380,8 @@ impl Warden {
         let Some(r) = Reader::new(data) else { return Writer::new(msg::FAILED).str(msg::TEXT, "malformed").finish() };
         let req = r.u32(msg::REQ).unwrap_or(0);
         let now = rt::unix_time();
+        // Skills and app actions see one date for the whole request.
+        self.desk.active().today = shell::weft::date::iso((now / 86_400) as i64);
         let ok = Writer::new(msg::OK).u32(msg::REQ, req).finish();
         match r.kind {
             msg::RUN => {
@@ -392,7 +394,6 @@ impl Warden {
             }
             msg::TOOL => {
                 let input = web::json::parse(&r.string(msg::INPUT)).unwrap_or(web::json::Value::Null);
-                self.desk.active().today = shell::weft::date::iso((now / 86_400) as i64);
                 let out = shell::tools::run(self.desk.active(), &mut RemoteStore(&mut self.vault), &r.string(msg::NAME), &input, now);
                 if let Some(p) = input.str("program") {
                     self.desk.note_program(p, matches!(out, Outcome::Shown(_)));
@@ -859,6 +860,12 @@ fn card(index: u32, v: &View) -> Vec<u8> {
         }
         w
     };
+    // An app's card ends with its actions: what the person can type.
+    let actions = (!v.actions.is_empty()).then(|| format!("{}: {}", v.title.to_lowercase(), v.actions.join(" · ")));
+    let with_actions = |f: Option<String>| match (f, actions.clone()) {
+        (Some(f), Some(a)) => Some(format!("{f}   {a}")),
+        (f, a) => f.or(a),
+    };
     match &v.body {
         Body::Table { cols, rows, footer } => {
             let cols: Vec<&str> = cols.iter().map(String::as_str).collect();
@@ -866,9 +873,9 @@ fn card(index: u32, v: &View) -> Vec<u8> {
                 let missing = if v.missing > 0 { format!(" ({} without {k})", v.missing) } else { String::new() };
                 format!("total {k}: {t}{missing}")
             });
-            table(w, &v.title, &cols, &mut rows.iter().cloned(), footer)
+            table(w, &v.title, &cols, &mut rows.iter().cloned(), with_actions(footer))
         }
-        Body::List(items) | Body::Grid(items) => table(w, &v.title, &[""], &mut items.iter().map(|i| alloc::vec![i.clone()]), None),
+        Body::List(items) | Body::Grid(items) => table(w, &v.title, &[""], &mut items.iter().map(|i| alloc::vec![i.clone()]), with_actions(None)),
         Body::Number { label, value } => w.str(ui::TITLE, &v.title).str(ui::KEY, label).str(ui::VALUE, value),
         Body::Open { title, text } => table(w, title, &[""], &mut text.lines().map(|l| alloc::vec![String::from(l)]), None),
     }

@@ -100,6 +100,10 @@ pub trait Host {
     fn content(&mut self, id: u64) -> Result<String, String>;
     /// "YYYY-MM-DD", fixed for the whole run.
     fn today(&self) -> String;
+    /// A field the person filled in, when the skill runs as an app's action.
+    fn arg(&self, _name: &str) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

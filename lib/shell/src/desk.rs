@@ -110,6 +110,10 @@ impl Desk {
     /// A Reflex answer for `text`, if there is one (learned phrasings run as
     /// "reflex": mediated like anything else, and announced as local).
     pub fn local(&mut self, store: &mut dyn Store, text: &str, agent: &str, time: u64) -> Option<Outcome> {
+        // An app's action ("habits log workout 5 km run"), with no model call.
+        if let Some(out) = self.active().app_action(store, text, time) {
+            return Some(out);
+        }
         match self.reflex.lookup(text)? {
             Local::NewWorkstream(n) => Some(self.switch(store, &n, true, agent, time)),
             Local::Switch(n) => Some(self.switch(store, &n, false, agent, time)),

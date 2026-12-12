@@ -70,7 +70,8 @@ typed as `/do PROGRAM`, and the editor is driven with Tab, typing and Esc.
 would write, using only the Vault's schema (the variant `atrium[key]:` is
 picked when the schema has that key) and the summaries of earlier calls.
 `skill NAME` is a Weft skill, kept in `bench/skills/NAME.weft` and sent through
-the `run_skill` tool. So:
+the `run_skill` tool; `tool NAME {json}` is any tool call with its input
+(e.g. `app_save`). So:
 - Atrium's scores are **upper bounds**. They don't measure whether Claude
   actually writes these programs; that needs the real model (see below).
 - Mock runs prove plumbing and bound interaction cost under a perfect model.
